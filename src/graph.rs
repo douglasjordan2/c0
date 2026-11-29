@@ -44,15 +44,18 @@ impl TemporalQuery {
     }
 }
 
+fn select_neo4j_target() -> Option<crate::config::Neo4jTarget> {
+    crate::config::project_neo4j_target().or_else(|| {
+        if env::var("NEO4J_URI").is_err() {
+            crate::config::home_neo4j_target()
+        } else {
+            None
+        }
+    })
+}
+
 fn neo4j_config() -> Result<(String, String, String)> {
-    if let Some(target) = crate::config::project_neo4j_target() {
-        let user = target.user.clone().unwrap_or_else(|| "neo4j".to_string());
-        let password = target.password()?.unwrap_or_default();
-        return Ok((target.uri, user, password));
-    }
-    if env::var("NEO4J_URI").is_err()
-        && let Some(target) = crate::config::home_neo4j_target()
-    {
+    if let Some(target) = select_neo4j_target() {
         let user = target.user.clone().unwrap_or_else(|| "neo4j".to_string());
         let password = target.password()?.unwrap_or_default();
         return Ok((target.uri, user, password));
@@ -61,6 +64,75 @@ fn neo4j_config() -> Result<(String, String, String)> {
     let user = env::var("NEO4J_USER").unwrap_or_default();
     let password = env::var("NEO4J_PASSWORD").unwrap_or_default();
     Ok((uri, user, password))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Neo4jLocation {
+    pub uri: String,
+    pub origin: String,
+}
+
+impl std::fmt::Display for Neo4jLocation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (from {})", self.uri, self.origin)
+    }
+}
+
+fn describe_neo4j_location(
+    target: Option<&crate::config::Neo4jTarget>,
+    env_uri: Option<&str>,
+) -> Neo4jLocation {
+    if let Some(target) = target {
+        let origin = target.source.as_ref().map_or_else(
+            || ".c0/config.toml".to_string(),
+            |p| p.display().to_string(),
+        );
+        return Neo4jLocation {
+            uri: target.uri.clone(),
+            origin,
+        };
+    }
+    match env_uri {
+        Some(uri) => Neo4jLocation {
+            uri: uri.to_string(),
+            origin: "NEO4J_URI".to_string(),
+        },
+        None => Neo4jLocation {
+            uri: DEFAULT_NEO4J_URI.to_string(),
+            origin: "built-in default".to_string(),
+        },
+    }
+}
+
+pub fn neo4j_location() -> Neo4jLocation {
+    let target = select_neo4j_target();
+    let env_uri = env::var("NEO4J_URI").ok();
+    describe_neo4j_location(target.as_ref(), env_uri.as_deref())
+}
+
+pub async fn active_patch_namespaces(
+    graph: &Graph,
+    name: &str,
+    namespaces: &[String],
+) -> Result<Vec<String>> {
+    let mut result = graph
+        .execute(
+            query(
+                "MATCH (p:KnowledgePatch {name: $name})
+                 WHERE p.namespace IN $namespaces AND p.invalid_at IS NULL
+                 RETURN DISTINCT p.namespace AS namespace",
+            )
+            .param("name", name)
+            .param("namespaces", namespaces.to_vec()),
+        )
+        .await?;
+    let mut found = Vec::new();
+    while let Some(row) = result.next().await? {
+        if let Ok(ns) = row.get::<String>("namespace") {
+            found.push(ns);
+        }
+    }
+    Ok(found)
 }
 
 #[derive(Debug, Clone)]
@@ -4048,6 +4120,31 @@ pub async fn mark_session_enriched(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neo4j_location_names_where_the_address_came_from() {
+        let target = crate::config::Neo4jTarget {
+            uri: "bolt://graph-host:7687".to_string(),
+            user: None,
+            password_file: None,
+            source: Some(std::path::PathBuf::from("/work/agency/.c0/config.toml")),
+        };
+        let from_project = describe_neo4j_location(Some(&target), Some("bolt://env-host:7687"));
+        assert_eq!(from_project.uri, "bolt://graph-host:7687");
+        assert_eq!(from_project.origin, "/work/agency/.c0/config.toml");
+        assert_eq!(
+            from_project.to_string(),
+            "bolt://graph-host:7687 (from /work/agency/.c0/config.toml)"
+        );
+
+        let from_env = describe_neo4j_location(None, Some("bolt://env-host:7687"));
+        assert_eq!(from_env.uri, "bolt://env-host:7687");
+        assert_eq!(from_env.origin, "NEO4J_URI");
+
+        let fallback = describe_neo4j_location(None, None);
+        assert_eq!(fallback.uri, DEFAULT_NEO4J_URI);
+        assert_eq!(fallback.origin, "built-in default");
+    }
 
     fn result(name: &str) -> SearchResult {
         SearchResult {

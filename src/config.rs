@@ -22,6 +22,8 @@ pub struct Neo4jTarget {
     pub user: Option<String>,
     #[serde(default)]
     pub password_file: Option<String>,
+    #[serde(skip)]
+    pub source: Option<PathBuf>,
 }
 
 impl Neo4jTarget {
@@ -41,7 +43,9 @@ impl Neo4jTarget {
 
 pub fn home_neo4j_target() -> Option<Neo4jTarget> {
     let config_file = dirs::home_dir()?.join(".c0").join("config.toml");
-    read_config(&config_file).ok()?.neo4j
+    let mut target = read_config(&config_file).ok()?.neo4j?;
+    target.source = Some(config_file);
+    Some(target)
 }
 
 pub fn project_neo4j_target() -> Option<Neo4jTarget> {
@@ -60,8 +64,9 @@ pub fn project_neo4j_target_from(start: &Path) -> Option<Neo4jTarget> {
         let config_file = d.join(".c0").join("config.toml");
         if config_file.exists()
             && let Ok(config) = read_config(&config_file)
-            && let Some(target) = config.neo4j
+            && let Some(mut target) = config.neo4j
         {
+            target.source = Some(config_file);
             return Some(target);
         }
         dir = d.parent();
@@ -959,6 +964,7 @@ mod tests {
         write_c0(&client, "namespace = \"client\"\n");
         let t = project_neo4j_target_from(&deep).unwrap();
         assert_eq!(t.uri, "bolt://graph-host:7687");
+        assert_eq!(t.source, Some(agency.join(".c0/config.toml")));
         assert_eq!(t.user.as_deref(), Some("alice"));
         assert!(t.password().is_err());
         assert!(project_neo4j_target_from(&root).is_none());
