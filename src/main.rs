@@ -947,6 +947,24 @@ enum EmptyWalk {
     OrphanedConcept,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PatchFallback {
+    NotFound,
+    Use(String),
+    Ambiguous(Vec<String>),
+}
+
+fn patch_fallback(active: &str, mut candidates: Vec<String>) -> PatchFallback {
+    candidates.retain(|ns| ns != active);
+    candidates.sort();
+    candidates.dedup();
+    match candidates.len() {
+        0 => PatchFallback::NotFound,
+        1 => PatchFallback::Use(candidates.remove(0)),
+        _ => PatchFallback::Ambiguous(candidates),
+    }
+}
+
 fn classify_empty_walk(
     resolved_via: &str,
     patch_count: usize,
@@ -1201,6 +1219,7 @@ async fn main() -> Result<()> {
                 println!("Project dir: (global only)");
             }
             println!("Searching namespaces: {:?}", ctx.namespaces);
+            println!("Neo4j: {}", graph::neo4j_location());
             let patch_dirs = config::get_all_patches_dirs(&ctx);
             if !patch_dirs.is_empty() {
                 println!("Patch directories:");
@@ -3344,8 +3363,10 @@ async fn main() -> Result<()> {
                     }
                     None => {
                         eprintln!(
-                            "Concept '{}' not found or already invalidated in namespace '{}'",
-                            name, ctx.namespace
+                            "Concept '{}' not found or already invalidated in namespace '{}' on {}",
+                            name,
+                            ctx.namespace,
+                            graph::neo4j_location().uri
                         );
                     }
                 }
@@ -3361,19 +3382,44 @@ async fn main() -> Result<()> {
                     .map(|s| parse_date_to_datetime(s))
                     .transpose()?;
 
-                match graph::invalidate_patch(
+                let mut target_namespace = ctx.namespace.clone();
+                let mut ambiguous: Option<Vec<String>> = None;
+                let mut outcome = graph::invalidate_patch(
                     &graph_conn,
                     &name,
-                    &ctx.namespace,
+                    &target_namespace,
                     invalid_at,
                     by.as_deref(),
                     reason.as_deref(),
                     &ctx.namespaces,
                 )
-                .await?
-                {
+                .await?;
+                if outcome.is_none() {
+                    let candidates =
+                        graph::active_patch_namespaces(&graph_conn, &name, &ctx.namespaces).await?;
+                    match patch_fallback(&ctx.namespace, candidates) {
+                        PatchFallback::Use(ns) => {
+                            outcome = graph::invalidate_patch(
+                                &graph_conn,
+                                &name,
+                                &ns,
+                                invalid_at,
+                                by.as_deref(),
+                                reason.as_deref(),
+                                &ctx.namespaces,
+                            )
+                            .await?;
+                            target_namespace = ns;
+                        }
+                        PatchFallback::Ambiguous(list) => ambiguous = Some(list),
+                        PatchFallback::NotFound => {}
+                    }
+                }
+
+                match outcome {
                     Some(invalid_dt) => {
                         println!("✓ Invalidated patch: {name}");
+                        println!("  namespace: {target_namespace}");
                         println!("  invalid_at: {invalid_dt}");
                         if let Some(ref by_name) = by {
                             println!("  invalidated_by: {by_name}");
@@ -3383,7 +3429,18 @@ async fn main() -> Result<()> {
                         }
                     }
                     None => {
-                        eprintln!("Patch '{name}' not found or already invalidated");
+                        if let Some(list) = ambiguous {
+                            eprintln!(
+                                "Patch '{name}' is active in more than one namespace ({}); run this from the project directory of the one you mean",
+                                list.join(", ")
+                            );
+                        } else {
+                            eprintln!(
+                                "Patch '{name}' not found or already invalidated in namespaces {:?} on {}",
+                                ctx.namespaces,
+                                graph::neo4j_location().uri
+                            );
+                        }
                     }
                 }
             }
@@ -3886,8 +3943,42 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        EmptyWalk, classify_empty_walk, inbox_has_dead_end, should_use_semantic, truncate_display,
+        EmptyWalk, PatchFallback, classify_empty_walk, inbox_has_dead_end, patch_fallback,
+        should_use_semantic, truncate_display,
     };
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn a_patch_in_one_other_chain_namespace_is_used() {
+        assert_eq!(
+            patch_fallback("child", names(&["parent"])),
+            PatchFallback::Use("parent".to_string())
+        );
+        assert_eq!(
+            patch_fallback("child", names(&["child", "parent", "parent"])),
+            PatchFallback::Use("parent".to_string())
+        );
+    }
+
+    #[test]
+    fn a_patch_in_several_chain_namespaces_is_ambiguous() {
+        assert_eq!(
+            patch_fallback("child", names(&["parent", "global"])),
+            PatchFallback::Ambiguous(names(&["global", "parent"]))
+        );
+    }
+
+    #[test]
+    fn a_patch_in_no_other_chain_namespace_is_not_found() {
+        assert_eq!(patch_fallback("child", Vec::new()), PatchFallback::NotFound);
+        assert_eq!(
+            patch_fallback("child", names(&["child"])),
+            PatchFallback::NotFound
+        );
+    }
 
     #[test]
     fn truncate_display_returns_short_strings_unchanged() {
