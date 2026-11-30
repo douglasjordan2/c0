@@ -925,14 +925,18 @@ fn log_dead_end(command: &str, query: &str, namespace: &str, context: Option<&st
         }
     }
 
+    let neo4j = graph::neo4j_location().uri;
+    let cwd = current_dir_string();
     let _ = reflector::with_inbox(|existing, f| {
-        if inbox_has_dead_end(existing, query, namespace) {
+        if inbox_has_dead_end(existing, query, namespace, &neo4j) {
             return;
         }
         let entry = serde_json::json!({
             "timestamp": chrono::Utc::now().to_rfc3339(),
             "session": session_id,
             "namespace": namespace,
+            "neo4j": neo4j,
+            "cwd": cwd,
             "command": command,
             "query": query,
             "context": context,
@@ -997,7 +1001,13 @@ fn extract_concept_action(
     }
 }
 
-fn inbox_has_dead_end(inbox: &str, query: &str, namespace: &str) -> bool {
+fn current_dir_string() -> Option<String> {
+    std::env::current_dir()
+        .ok()
+        .map(|p| p.display().to_string())
+}
+
+fn inbox_has_dead_end(inbox: &str, query: &str, namespace: &str, neo4j: &str) -> bool {
     let wanted = query.trim().to_lowercase();
     inbox
         .lines()
@@ -1011,7 +1021,11 @@ fn inbox_has_dead_end(inbox: &str, query: &str, namespace: &str) -> bool {
                 .get("namespace")
                 .and_then(|v| v.as_str())
                 .is_some_and(|ns| ns == namespace);
-            same_query && same_namespace
+            let same_graph = entry
+                .get("neo4j")
+                .and_then(|v| v.as_str())
+                .is_none_or(|uri| uri == neo4j);
+            same_query && same_namespace && same_graph
         })
 }
 
@@ -3617,12 +3631,14 @@ async fn main() -> Result<()> {
 
             let queued = if extraction_config.queue_unknown && !unknown_concepts.is_empty() {
                 let session_id = get_session_id().unwrap_or_else(|| "unknown".to_string());
+                let neo4j = graph::neo4j_location().uri;
+                let cwd = current_dir_string();
                 reflector::with_inbox(|existing, f| {
                     let mut written: Vec<String> = Vec::new();
                     for concept in &unknown_concepts {
                         let key = concept.trim().to_lowercase();
                         if written.contains(&key)
-                            || inbox_has_dead_end(existing, concept, &ctx.namespace)
+                            || inbox_has_dead_end(existing, concept, &ctx.namespace, &neo4j)
                         {
                             continue;
                         }
@@ -3631,6 +3647,8 @@ async fn main() -> Result<()> {
                             "timestamp": chrono::Utc::now().to_rfc3339(),
                             "session": session_id,
                             "namespace": ctx.namespace,
+                            "neo4j": neo4j,
+                            "cwd": cwd,
                             "command": "extract-concepts",
                             "query": concept,
                             "context": format!("Extracted from prompt: {}", &prompt[..std::cmp::min(100, prompt.len())]),
@@ -4151,8 +4169,46 @@ mod tests {
             r#"{"query":"tiktok-shop","namespace":"voltr","command":"extract-concepts"}"#,
             "\n",
         );
-        assert!(inbox_has_dead_end(inbox, "voltr", "global"));
-        assert!(inbox_has_dead_end(inbox, " tiktok-shop ", "voltr"));
+        assert!(inbox_has_dead_end(
+            inbox,
+            "voltr",
+            "global",
+            "bolt://localhost:7687"
+        ));
+        assert!(inbox_has_dead_end(
+            inbox,
+            " tiktok-shop ",
+            "voltr",
+            "bolt://localhost:7687"
+        ));
+    }
+
+    #[test]
+    fn a_dead_end_on_another_graph_is_not_a_repeat() {
+        let inbox = concat!(
+            r#"{"query":"expo-router","namespace":"global","neo4j":"bolt://graph-host:7687"}"#,
+            "\n",
+            r#"{"query":"legacy-entry","namespace":"global"}"#,
+            "\n",
+        );
+        assert!(inbox_has_dead_end(
+            inbox,
+            "expo-router",
+            "global",
+            "bolt://graph-host:7687"
+        ));
+        assert!(!inbox_has_dead_end(
+            inbox,
+            "expo-router",
+            "global",
+            "bolt://localhost:7687"
+        ));
+        assert!(inbox_has_dead_end(
+            inbox,
+            "legacy-entry",
+            "global",
+            "bolt://localhost:7687"
+        ));
     }
 
     #[test]
@@ -4162,9 +4218,24 @@ mod tests {
             "\n",
             "not json at all\n",
         );
-        assert!(!inbox_has_dead_end(inbox, "voltr", "global"));
-        assert!(!inbox_has_dead_end(inbox, "spiffy", "voltr"));
-        assert!(!inbox_has_dead_end("", "voltr", "voltr"));
+        assert!(!inbox_has_dead_end(
+            inbox,
+            "voltr",
+            "global",
+            "bolt://localhost:7687"
+        ));
+        assert!(!inbox_has_dead_end(
+            inbox,
+            "spiffy",
+            "voltr",
+            "bolt://localhost:7687"
+        ));
+        assert!(!inbox_has_dead_end(
+            "",
+            "voltr",
+            "voltr",
+            "bolt://localhost:7687"
+        ));
     }
 
     #[test]

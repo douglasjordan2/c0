@@ -650,8 +650,10 @@ pub async fn relate(
         return Err(anyhow!(
             "Could not create relationship '{from}' -[{rel_type}]-> '{to}': \
              the source concept was not found in namespaces {from_ns:?} and/or the \
-             target {target_kind} was not found in namespaces {to_ns:?}. Create both \
-             first (e.g. `c0 add concept`), or qualify an endpoint as `<namespace>:<name>`."
+             target {target_kind} was not found in namespaces {to_ns:?} on {graph_uri}. \
+             Create both first (e.g. `c0 add concept`), or qualify an endpoint as \
+             `<namespace>:<name>`.",
+            graph_uri = neo4j_location().uri
         ));
     }
     Ok(())
