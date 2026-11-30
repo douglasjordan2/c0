@@ -2092,6 +2092,20 @@ async fn main() -> Result<()> {
             }
 
             if connected.is_empty() {
+                let inbound = graph::traverse_symmetric_inbound(
+                    &graph_conn,
+                    &concept,
+                    &ctx.namespaces,
+                    &temporal,
+                    walk_limit,
+                )
+                .await
+                .unwrap_or_default();
+                connected =
+                    graph::connections_with_fallback(connected, inbound, walk_limit as usize);
+            }
+
+            if connected.is_empty() {
                 let concept_resolved =
                     graph::concept_exists(&graph_conn, &concept, &ctx.namespaces).await?;
                 let outcome = classify_empty_walk(resolved_via, patch_count, concept_resolved);
