@@ -183,6 +183,39 @@ pub fn release() -> Result<()> {
     Ok(())
 }
 
+pub(crate) const REVIEW_REQUIRED_FIELDS: &[&str] =
+    &["query", "namespace", "classification", "reason"];
+
+pub(crate) fn validate_review_entry(value: &serde_json::Value) -> Result<(), String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "entry is not a JSON object".to_string())?;
+
+    let filled = |field: &str| {
+        obj.get(field)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+
+    for field in REVIEW_REQUIRED_FIELDS {
+        if !filled(field) {
+            return Err(format!("missing or empty required field `{field}`"));
+        }
+    }
+
+    let classification = obj
+        .get("classification")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    if classification.eq_ignore_ascii_case("QUEUE") && !filled("suggested_action") {
+        return Err(
+            "a QUEUE entry needs `suggested_action` saying what the human should run".to_string(),
+        );
+    }
+
+    Ok(())
+}
+
 pub fn enqueue_review() -> Result<()> {
     let mut input = String::new();
     io::stdin().read_to_string(&mut input)?;
@@ -192,6 +225,8 @@ pub fn enqueue_review() -> Result<()> {
         let value: serde_json::Value = serde_json::from_str(line).map_err(|e| {
             anyhow::anyhow!("line {} is not valid JSON ({e}); nothing queued", i + 1)
         })?;
+        validate_review_entry(&value)
+            .map_err(|e| anyhow::anyhow!("line {}: {e}; nothing queued", i + 1))?;
         lines.push(serde_json::to_string(&value)?);
     }
 
@@ -1005,6 +1040,69 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn entry(json: &str) -> serde_json::Value {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn a_complete_queue_entry_is_accepted() {
+        assert_eq!(
+            validate_review_entry(&entry(
+                r#"{"query":"pdp-banner","namespace":"global","classification":"QUEUE",
+                    "reason":"exists but I cannot describe it",
+                    "suggested_action":"c0 add concept pdp-banner -d '...'"}"#
+            )),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_queue_entry_without_suggested_action_is_rejected() {
+        let err = validate_review_entry(&entry(
+            r#"{"query":"pdp-banner","namespace":"global","classification":"queue",
+                "reason":"exists but I cannot describe it"}"#,
+        ))
+        .unwrap_err();
+
+        assert!(err.contains("suggested_action"), "{err}");
+    }
+
+    #[test]
+    fn an_empty_or_blank_required_field_is_rejected_by_name() {
+        for (json, field) in [
+            (r#"{}"#, "query"),
+            (
+                r#"{"query":"x","classification":"QUEUE","reason":"r","suggested_action":"a"}"#,
+                "namespace",
+            ),
+            (
+                r#"{"query":"x","namespace":"global","classification":"QUEUE","reason":"   ",
+                    "suggested_action":"a"}"#,
+                "reason",
+            ),
+        ] {
+            let err = validate_review_entry(&entry(json)).unwrap_err();
+            assert!(err.contains(field), "{json} -> {err}");
+        }
+    }
+
+    #[test]
+    fn a_non_object_entry_is_rejected() {
+        let err = validate_review_entry(&entry("5")).unwrap_err();
+
+        assert!(err.contains("not a JSON object"), "{err}");
+    }
+
+    #[test]
+    fn suggested_action_is_only_required_for_queue_entries() {
+        assert_eq!(
+            validate_review_entry(&entry(
+                r#"{"query":"x","namespace":"global","classification":"COMMIT","reason":"r"}"#
+            )),
+            Ok(())
+        );
     }
 
     #[test]
