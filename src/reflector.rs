@@ -402,6 +402,54 @@ pub fn clear() -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn review_entry_lines(entry: &serde_json::Value, index: usize) -> Vec<String> {
+    let field = |name: &str| {
+        entry
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+
+    let query = field("query").unwrap_or("?");
+    let reason = field("reason").unwrap_or("Ghost was uncertain");
+    let timestamp = field("timestamp").unwrap_or("?");
+
+    let mut lines = vec![format!("{}. \"{}\"", index + 1, query)];
+    if let Some(namespace) = field("namespace") {
+        lines.push(format!("   Namespace: {namespace}"));
+    }
+    lines.push(format!("   Reason: {reason}"));
+    if let Some(action) = field("suggested_action") {
+        lines.push(format!("   Suggested: {action}"));
+    }
+    lines.push(format!("   From: {timestamp}"));
+    lines
+}
+
+pub(crate) fn review_commit_command(entry: &serde_json::Value) -> String {
+    let field = |name: &str| {
+        entry
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+
+    if let Some(action) = field("suggested_action") {
+        return action.to_string();
+    }
+
+    let name = field("query")
+        .unwrap_or("?")
+        .replace(' ', "-")
+        .to_lowercase();
+    match field("namespace") {
+        Some(namespace) => format!("c0 add concept {name} -t {namespace}"),
+        None => format!("c0 add concept {name}"),
+    }
+}
+
 pub fn review() -> Result<()> {
     let dir = ensure_dir()?;
     let content = read_or_empty(&dir.join(REVIEW_FILE))?;
@@ -420,19 +468,9 @@ pub fn review() -> Result<()> {
 
     for (i, line) in lines.iter().enumerate() {
         if let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) {
-            let query = entry.get("query").and_then(|v| v.as_str()).unwrap_or("?");
-            let reason = entry
-                .get("reason")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Ghost was uncertain");
-            let timestamp = entry
-                .get("timestamp")
-                .and_then(|v| v.as_str())
-                .unwrap_or("?");
-
-            println!("{}. \"{}\"", i + 1, query);
-            println!("   Reason: {reason}");
-            println!("   From: {timestamp}");
+            for display in review_entry_lines(&entry, i) {
+                println!("{display}");
+            }
             println!();
             print!("   Action? [c]ommit / [s]kip / [q]uit: ");
             io::stdout().flush()?;
@@ -443,7 +481,7 @@ pub fn review() -> Result<()> {
 
             match choice.as_str() {
                 "c" | "commit" => {
-                    println!("   → Run: c0 add concept {query}");
+                    println!("   → Run: {}", review_commit_command(&entry));
                     handled.push(line.to_string());
                 }
                 "s" | "skip" => {
@@ -1102,6 +1140,83 @@ mod tests {
                 r#"{"query":"x","namespace":"global","classification":"COMMIT","reason":"r"}"#
             )),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn review_listing_shows_namespace_and_suggested_action() {
+        let lines = review_entry_lines(
+            &entry(
+                r#"{"query":"widget-x","namespace":"storefront","reason":"meaning unclear",
+                    "suggested_action":"c0 add concept widget-x -t storefront -d '<what it is>'",
+                    "timestamp":"2026-09-16T22:40:08Z"}"#,
+            ),
+            0,
+        );
+
+        assert_eq!(
+            lines,
+            vec![
+                "1. \"widget-x\"".to_string(),
+                "   Namespace: storefront".to_string(),
+                "   Reason: meaning unclear".to_string(),
+                "   Suggested: c0 add concept widget-x -t storefront -d '<what it is>'".to_string(),
+                "   From: 2026-09-16T22:40:08Z".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn review_listing_omits_missing_or_blank_optional_fields() {
+        let lines = review_entry_lines(
+            &entry(r#"{"query":"widget-x","namespace":"  ","suggested_action":""}"#),
+            2,
+        );
+
+        assert_eq!(
+            lines,
+            vec![
+                "3. \"widget-x\"".to_string(),
+                "   Reason: Ghost was uncertain".to_string(),
+                "   From: ?".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn commit_action_offers_the_entrys_suggested_action() {
+        let command = review_commit_command(&entry(
+            r#"{"query":"shopify-cutover","namespace":"global",
+                "suggested_action":"c0 add concept shopify-cutover -t global -d '<go-live sequence>'"}"#,
+        ));
+
+        assert_eq!(
+            command,
+            "c0 add concept shopify-cutover -t global -d '<go-live sequence>'"
+        );
+    }
+
+    #[test]
+    fn commit_action_without_suggested_action_keeps_the_entrys_namespace() {
+        assert_eq!(
+            review_commit_command(&entry(
+                r#"{"query":"expo-router","namespace":"storefront"}"#
+            )),
+            "c0 add concept expo-router -t storefront"
+        );
+        assert_eq!(
+            review_commit_command(&entry(r#"{"query":"expo-router"}"#)),
+            "c0 add concept expo-router"
+        );
+    }
+
+    #[test]
+    fn commit_action_hyphenates_a_multi_word_query_into_one_concept_name() {
+        assert_eq!(
+            review_commit_command(&entry(
+                r#"{"query":"Loyalty Points Tiers","namespace":"storefront"}"#
+            )),
+            "c0 add concept loyalty-points-tiers -t storefront"
         );
     }
 
