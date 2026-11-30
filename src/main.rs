@@ -977,6 +977,26 @@ fn classify_empty_walk(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExtractConceptAction {
+    Create,
+    Describe,
+    LinkOnly,
+}
+
+fn extract_concept_action(
+    exists: bool,
+    existing_description: Option<&str>,
+) -> ExtractConceptAction {
+    if !exists {
+        return ExtractConceptAction::Create;
+    }
+    match existing_description.map(str::trim) {
+        Some(d) if !d.is_empty() => ExtractConceptAction::LinkOnly,
+        _ => ExtractConceptAction::Describe,
+    }
+}
+
 fn inbox_has_dead_end(inbox: &str, query: &str, namespace: &str) -> bool {
     let wanted = query.trim().to_lowercase();
     inbox
@@ -3301,36 +3321,67 @@ async fn main() -> Result<()> {
 
                     for topic in &extraction.topics {
                         let concept_name = &topic.normalized_name;
-                        let embed_text = format!("{}: {}", topic.name, topic.context);
+                        let scope = [ctx.namespace.clone()];
+                        let exists = graph::concept_exists(&graph_conn, concept_name, &scope)
+                            .await
+                            .unwrap_or(false);
+                        let existing_description =
+                            graph::get_concept_description(&graph_conn, concept_name, &scope)
+                                .await
+                                .unwrap_or(None);
+                        let action =
+                            extract_concept_action(exists, existing_description.as_deref());
 
-                        match client.embed(&embed_text).await {
-                            Ok(embedding) => {
-                                graph::add_concept(
-                                    &graph_conn,
-                                    concept_name,
-                                    &ctx.namespace,
-                                    Some(&topic.context),
-                                    Some("transcript-extraction"),
-                                    None,
-                                    Some(&embedding),
-                                    None,
-                                )
-                                .await?;
-                                println!("   Created concept: {concept_name}");
-
-                                graph::relate(
-                                    &graph_conn,
-                                    concept_name,
-                                    "DISCUSSED_IN",
-                                    &patch_name,
-                                    &ctx.namespaces,
-                                )
-                                .await?;
+                        let wrote = if action == ExtractConceptAction::LinkOnly {
+                            true
+                        } else {
+                            let embed_text = format!("{}: {}", topic.name, topic.context);
+                            match client.embed(&embed_text).await {
+                                Ok(embedding) => {
+                                    graph::add_concept(
+                                        &graph_conn,
+                                        concept_name,
+                                        &ctx.namespace,
+                                        Some(&topic.context),
+                                        Some("transcript-extraction"),
+                                        None,
+                                        Some(&embedding),
+                                        None,
+                                    )
+                                    .await?;
+                                    true
+                                }
+                                Err(e) => {
+                                    eprintln!("   ⚠ Could not create concept {concept_name}: {e}");
+                                    false
+                                }
                             }
-                            Err(e) => {
-                                eprintln!("   ⚠ Could not create concept {concept_name}: {e}");
+                        };
+
+                        if !wrote {
+                            continue;
+                        }
+
+                        match action {
+                            ExtractConceptAction::Create => {
+                                println!("   Created concept: {concept_name}");
+                            }
+                            ExtractConceptAction::Describe => {
+                                println!("   Described concept: {concept_name}");
+                            }
+                            ExtractConceptAction::LinkOnly => {
+                                println!("   Linked existing concept: {concept_name}");
                             }
                         }
+
+                        graph::relate(
+                            &graph_conn,
+                            concept_name,
+                            "DISCUSSED_IN",
+                            &patch_name,
+                            &ctx.namespaces,
+                        )
+                        .await?;
                     }
                 }
 
@@ -3957,8 +4008,9 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        EmptyWalk, PatchFallback, classify_empty_walk, inbox_has_dead_end, patch_fallback,
-        should_use_semantic, truncate_display,
+        EmptyWalk, ExtractConceptAction, PatchFallback, classify_empty_walk,
+        extract_concept_action, inbox_has_dead_end, patch_fallback, should_use_semantic,
+        truncate_display,
     };
 
     fn names(list: &[&str]) -> Vec<String> {
@@ -4022,6 +4074,38 @@ mod tests {
             let out = truncate_display(mixed, max);
             assert!(out.len() <= max.max(3), "max={max} out={out:?}");
         }
+    }
+
+    #[test]
+    fn transcript_indexing_keeps_an_existing_description() {
+        assert_eq!(
+            extract_concept_action(true, Some("Hosted ecommerce platform.")),
+            ExtractConceptAction::LinkOnly
+        );
+    }
+
+    #[test]
+    fn transcript_indexing_creates_a_concept_that_is_absent() {
+        assert_eq!(
+            extract_concept_action(false, None),
+            ExtractConceptAction::Create
+        );
+        assert_eq!(
+            extract_concept_action(false, Some("Hosted ecommerce platform.")),
+            ExtractConceptAction::Create
+        );
+    }
+
+    #[test]
+    fn transcript_indexing_fills_in_a_blank_description() {
+        assert_eq!(
+            extract_concept_action(true, None),
+            ExtractConceptAction::Describe
+        );
+        assert_eq!(
+            extract_concept_action(true, Some("   ")),
+            ExtractConceptAction::Describe
+        );
     }
 
     #[test]
