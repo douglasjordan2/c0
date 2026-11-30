@@ -3,8 +3,10 @@ use chrono::{DateTime, Utc};
 use neo4rs::{Graph, query};
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::time::Duration;
 
 const DEFAULT_NEO4J_URI: &str = "bolt://localhost:7687";
+const NEO4J_CONNECT_TIMEOUT_SECS: u64 = 5;
 
 #[derive(Debug, Clone, Default)]
 pub struct TemporalQuery {
@@ -286,8 +288,44 @@ pub struct EnrichmentInputs {
 
 pub async fn connect() -> Result<Graph> {
     let (uri, user, password) = neo4j_config()?;
-    let graph = Graph::new(&uri, &user, &password).await?;
-    Ok(graph)
+    connect_to(&uri, &user, &password).await
+}
+
+pub async fn connect_to(uri: &str, user: &str, password: &str) -> Result<Graph> {
+    let probe = tokio::time::timeout(Duration::from_secs(NEO4J_CONNECT_TIMEOUT_SECS), async {
+        let graph = Graph::new(uri, user, password).await?;
+        ping(&graph).await?;
+        Ok::<Graph, anyhow::Error>(graph)
+    })
+    .await;
+
+    match probe {
+        Ok(Ok(graph)) => Ok(graph),
+        Ok(Err(e)) => Err(anyhow!(unreachable_message(
+            uri,
+            NEO4J_CONNECT_TIMEOUT_SECS,
+            &ProbeFailure::Rejected(e.to_string()),
+        ))),
+        Err(_) => Err(anyhow!(unreachable_message(
+            uri,
+            NEO4J_CONNECT_TIMEOUT_SECS,
+            &ProbeFailure::TimedOut,
+        ))),
+    }
+}
+
+pub(crate) enum ProbeFailure {
+    TimedOut,
+    Rejected(String),
+}
+
+pub(crate) fn unreachable_message(uri: &str, timeout_secs: u64, failure: &ProbeFailure) -> String {
+    match failure {
+        ProbeFailure::TimedOut => format!(
+            "Neo4j at {uri} did not respond within {timeout_secs}s. Check that it is running: cd ~/c0 && docker compose up -d"
+        ),
+        ProbeFailure::Rejected(err) => format!("Neo4j at {uri} is unavailable: {err}"),
+    }
 }
 
 pub async fn ping(graph: &Graph) -> Result<()> {
@@ -4521,5 +4559,59 @@ mod tests {
                 "{rel} is in PATCH_TARGET_RELS but targets_patch() returned false"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn connect_to_gives_up_when_the_server_accepts_but_never_answers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut accepted = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                accepted.push(socket);
+            }
+        });
+
+        let uri = format!("bolt://{addr}");
+        let started = std::time::Instant::now();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            connect_to(&uri, "neo4j", "unused"),
+        )
+        .await
+        .expect("connect_to must not block indefinitely on an unresponsive host")
+        .map(|_| ())
+        .expect_err("connect_to must fail against a host that never answers");
+
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            err.to_string().contains(&uri),
+            "error should name the target: {err}"
+        );
+    }
+
+    #[test]
+    fn unreachable_message_names_the_target_and_distinguishes_a_stall_from_a_refusal() {
+        let uri = "bolt://10.255.255.1:7687";
+
+        let stalled = unreachable_message(uri, 5, &ProbeFailure::TimedOut);
+        assert!(stalled.contains(uri), "{stalled}");
+        assert!(stalled.contains("within 5s"), "{stalled}");
+
+        let refused = unreachable_message(
+            uri,
+            5,
+            &ProbeFailure::Rejected("authentication failure".to_string()),
+        );
+        assert!(refused.contains(uri), "{refused}");
+        assert!(refused.contains("authentication failure"), "{refused}");
+        assert!(
+            !refused.contains("did not respond"),
+            "a refusal must not be reported as a stall: {refused}"
+        );
     }
 }
