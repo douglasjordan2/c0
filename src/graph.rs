@@ -640,6 +640,64 @@ pub const WALK_DENY_RELS: &[&str] = &[
 /// latency/memory risk on dense graphs.
 pub const WALK_DEFAULT_LIMIT: i64 = 200;
 
+pub const WALK_SYMMETRIC_RELS: &[&str] = &["RELATED_TO", "RELATES_TO", "SAME_AS"];
+
+pub fn symmetric_inbound_cypher(temporal_clause: &str) -> String {
+    let rels = WALK_SYMMETRIC_RELS.join("|");
+    format!(
+        "MATCH (start:Concept {{name: $start}})<-[:{rels}]-(connected:Concept) \
+         WHERE start.namespace IN $namespaces AND connected.namespace IN $namespaces{temporal_clause} \
+         RETURN DISTINCT connected.name AS name \
+         LIMIT $limit"
+    )
+}
+
+pub fn connections_with_fallback(
+    primary: Vec<String>,
+    fallback: Vec<String>,
+    limit: usize,
+) -> Vec<String> {
+    if !primary.is_empty() {
+        return primary;
+    }
+    let mut out: Vec<String> = Vec::new();
+    for name in fallback {
+        if out.len() >= limit {
+            break;
+        }
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+pub async fn traverse_symmetric_inbound(
+    graph: &Graph,
+    start: &str,
+    namespaces: &[String],
+    temporal: &TemporalQuery,
+    limit: i64,
+) -> Result<Vec<String>> {
+    let cypher = symmetric_inbound_cypher(&temporal.build_and_clause("connected"));
+    let mut result = graph
+        .execute(
+            query(&cypher)
+                .param("start", start)
+                .param("namespaces", namespaces.to_vec())
+                .param("limit", limit),
+        )
+        .await?;
+
+    let mut names = Vec::new();
+    while let Some(row) = result.next().await? {
+        if let Ok(name) = row.get::<String>("name") {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
 pub async fn traverse_temporal(
     graph: &Graph,
     start: &str,
@@ -4318,6 +4376,56 @@ mod tests {
 
         assert_eq!(closest_candidate(&candidates).unwrap().name, "nearer");
         assert!(closest_candidate(&[candidate("kw-only", 0.4, None)]).is_none());
+    }
+
+    #[test]
+    fn fallback_is_ignored_when_directed_traversal_found_anything() {
+        let primary = vec!["direct-hit".to_string()];
+        let fallback = vec!["inbound-a".to_string(), "inbound-b".to_string()];
+
+        assert_eq!(
+            connections_with_fallback(primary.clone(), fallback, 200),
+            primary
+        );
+    }
+
+    #[test]
+    fn fallback_supplies_inbound_neighbours_when_directed_traversal_is_empty() {
+        let fallback = vec![
+            "bfcm-sitewide-discount-sale".to_string(),
+            "bfcm-discount-deactivation".to_string(),
+            "bfcm-sitewide-discount-sale".to_string(),
+        ];
+
+        assert_eq!(
+            connections_with_fallback(Vec::new(), fallback, 200),
+            vec![
+                "bfcm-sitewide-discount-sale".to_string(),
+                "bfcm-discount-deactivation".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn fallback_respects_the_walk_limit_and_stays_empty_without_candidates() {
+        let fallback = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+
+        assert_eq!(
+            connections_with_fallback(Vec::new(), fallback, 2),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        assert!(connections_with_fallback(Vec::new(), Vec::new(), 200).is_empty());
+    }
+
+    #[test]
+    fn symmetric_inbound_cypher_is_inbound_and_limited_to_symmetric_types() {
+        let cypher = symmetric_inbound_cypher("");
+
+        assert!(cypher.contains("<-[:RELATED_TO|RELATES_TO|SAME_AS]-"));
+        assert!(!cypher.contains("]->(connected"));
+        for denied in WALK_DENY_RELS {
+            assert!(!cypher.contains(denied), "{denied} must not be traversed");
+        }
     }
 
     #[test]
