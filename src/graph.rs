@@ -1741,6 +1741,15 @@ pub async fn find_similar_triggers(
     Ok(triggers)
 }
 
+pub fn related_concept_names_cypher() -> &'static str {
+    "MATCH (c:Concept {name: $name})
+     WHERE c.namespace IN $namespaces
+     MATCH (c)-[:RELATES_TO|DEPENDS_ON|USES]-(related:Concept)
+     WHERE related.namespace IN $namespaces
+     RETURN DISTINCT related.name AS name
+     LIMIT 10"
+}
+
 pub async fn get_related_concept_names(
     graph: &Graph,
     name: &str,
@@ -1748,16 +1757,9 @@ pub async fn get_related_concept_names(
 ) -> Result<Vec<String>> {
     let mut result = graph
         .execute(
-            query(
-                "MATCH (c:Concept {name: $name})
-             WHERE c.namespace IN $namespaces
-             OPTIONAL MATCH (c)-[:RELATES_TO|DEPENDS_ON|USES]-(related:Concept)
-             WHERE related.namespace IN $namespaces
-             RETURN DISTINCT related.name AS name
-             LIMIT 10",
-            )
-            .param("name", name)
-            .param("namespaces", namespaces.to_vec()),
+            query(related_concept_names_cypher())
+                .param("name", name)
+                .param("namespaces", namespaces.to_vec()),
         )
         .await?;
 
@@ -4518,6 +4520,19 @@ mod tests {
         for denied in WALK_DENY_RELS {
             assert!(!cypher.contains(denied), "{denied} must not be traversed");
         }
+    }
+
+    #[test]
+    fn related_concept_names_cypher_requires_a_matched_neighbour() {
+        let cypher = related_concept_names_cypher();
+
+        assert!(
+            !cypher.contains("OPTIONAL"),
+            "an optional expand emits a NULL row that LIMIT counts and the caller discards"
+        );
+        assert!(cypher.contains("MATCH (c)-[:RELATES_TO|DEPENDS_ON|USES]-(related:Concept)"));
+        assert!(cypher.contains("RETURN DISTINCT related.name AS name"));
+        assert!(cypher.contains("LIMIT 10"));
     }
 
     #[test]
