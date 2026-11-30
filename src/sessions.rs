@@ -207,6 +207,23 @@ fn route_namespace(topic: Option<&str>, source: &str, allowed: &[String]) -> Str
         .unwrap_or_else(|| source.to_string())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnrichConceptAction {
+    Create,
+    Describe,
+    LinkOnly,
+}
+
+fn enrich_concept_action(exists: bool, existing_description: Option<&str>) -> EnrichConceptAction {
+    if !exists {
+        return EnrichConceptAction::Create;
+    }
+    match existing_description.map(str::trim) {
+        Some(d) if !d.is_empty() => EnrichConceptAction::LinkOnly,
+        _ => EnrichConceptAction::Describe,
+    }
+}
+
 fn file_mtime_ms(path: &PathBuf) -> Option<u64> {
     std::fs::metadata(path)
         .ok()
@@ -2163,32 +2180,46 @@ pub async fn enrich_session(session_id: &str, namespace: &str, force: bool) -> R
             namespace.to_string()
         };
 
-        let embedding = if let Some(ref client) = ollama {
-            client
-                .embed(&format!("{}: {}", concept.name, concept.description))
+        let target_scope = [target_ns.clone()];
+        let exists = graph::concept_exists(&graph_conn, &concept.name, &target_scope)
+            .await
+            .unwrap_or(false);
+        let existing_description =
+            graph::get_concept_description(&graph_conn, &concept.name, &target_scope)
                 .await
-                .ok()
-        } else {
-            None
-        };
+                .unwrap_or(None);
+        let action = enrich_concept_action(exists, existing_description.as_deref());
 
-        if let Err(e) = graph::add_concept(
-            &graph_conn,
-            &concept.name,
-            &target_ns,
-            Some(&concept.description),
-            Some("session-enrichment"),
-            None,
-            embedding.as_deref(),
-            None,
-        )
-        .await
-        {
-            eprintln!("  failed to add concept {}: {e}", concept.name);
-            stats.errors += 1;
-            continue;
+        if action != EnrichConceptAction::LinkOnly {
+            let embedding = if let Some(ref client) = ollama {
+                client
+                    .embed(&format!("{}: {}", concept.name, concept.description))
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+
+            if let Err(e) = graph::add_concept(
+                &graph_conn,
+                &concept.name,
+                &target_ns,
+                Some(&concept.description),
+                Some("session-enrichment"),
+                None,
+                embedding.as_deref(),
+                None,
+            )
+            .await
+            {
+                eprintln!("  failed to add concept {}: {e}", concept.name);
+                stats.errors += 1;
+                continue;
+            }
+            if action == EnrichConceptAction::Create {
+                stats.concepts_created += 1;
+            }
         }
-        stats.concepts_created += 1;
 
         if let Err(e) =
             graph::link_concept_to_session(&graph_conn, &concept.name, &target_ns, session_id, 1)
@@ -2199,13 +2230,15 @@ pub async fn enrich_session(session_id: &str, namespace: &str, force: bool) -> R
             continue;
         }
         stats.concepts_linked += 1;
-        if extraction.routing.enabled && target_ns != namespace {
-            println!(
-                "  • [{target_ns}] {} — {}",
-                concept.name, concept.description
-            );
+        let stored_description = if action == EnrichConceptAction::LinkOnly {
+            existing_description.as_deref().unwrap_or_default()
         } else {
-            println!("  • {} — {}", concept.name, concept.description);
+            concept.description.as_str()
+        };
+        if extraction.routing.enabled && target_ns != namespace {
+            println!("  • [{target_ns}] {} — {stored_description}", concept.name);
+        } else {
+            println!("  • {} — {stored_description}", concept.name);
         }
     }
 
@@ -2327,30 +2360,44 @@ pub async fn enrich_all(namespaces: &[String], limit: usize, force: bool) -> Res
                 ns.clone()
             };
 
-            let embedding = if let Some(ref client) = ollama {
-                client
-                    .embed(&format!("{}: {}", concept.name, concept.description))
+            let target_scope = [target_ns.clone()];
+            let exists = graph::concept_exists(&graph_conn, &concept.name, &target_scope)
+                .await
+                .unwrap_or(false);
+            let existing_description =
+                graph::get_concept_description(&graph_conn, &concept.name, &target_scope)
                     .await
-                    .ok()
-            } else {
-                None
-            };
-            let added = graph::add_concept(
-                &graph_conn,
-                &concept.name,
-                &target_ns,
-                Some(&concept.description),
-                Some("session-enrichment"),
-                None,
-                embedding.as_deref(),
-                None,
-            )
-            .await;
-            if added.is_err() {
-                total.errors += 1;
-                continue;
+                    .unwrap_or(None);
+            let action = enrich_concept_action(exists, existing_description.as_deref());
+
+            if action != EnrichConceptAction::LinkOnly {
+                let embedding = if let Some(ref client) = ollama {
+                    client
+                        .embed(&format!("{}: {}", concept.name, concept.description))
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
+                let added = graph::add_concept(
+                    &graph_conn,
+                    &concept.name,
+                    &target_ns,
+                    Some(&concept.description),
+                    Some("session-enrichment"),
+                    None,
+                    embedding.as_deref(),
+                    None,
+                )
+                .await;
+                if added.is_err() {
+                    total.errors += 1;
+                    continue;
+                }
+                if action == EnrichConceptAction::Create {
+                    total.concepts_created += 1;
+                }
             }
-            total.concepts_created += 1;
             if graph::link_concept_to_session(&graph_conn, &concept.name, &target_ns, sid, 1)
                 .await
                 .is_ok()
@@ -2419,6 +2466,37 @@ mod enrichment_tests {
             tool_use_count: tools,
             embedding: emb,
         }
+    }
+
+    #[test]
+    fn enrichment_keeps_an_existing_description() {
+        assert_eq!(
+            enrich_concept_action(
+                true,
+                Some("Client-side scripting language used in web development.")
+            ),
+            EnrichConceptAction::LinkOnly
+        );
+    }
+
+    #[test]
+    fn enrichment_creates_a_concept_that_is_absent() {
+        assert_eq!(
+            enrich_concept_action(false, None),
+            EnrichConceptAction::Create
+        );
+    }
+
+    #[test]
+    fn enrichment_fills_in_a_blank_description() {
+        assert_eq!(
+            enrich_concept_action(true, None),
+            EnrichConceptAction::Describe
+        );
+        assert_eq!(
+            enrich_concept_action(true, Some("   ")),
+            EnrichConceptAction::Describe
+        );
     }
 
     #[test]
