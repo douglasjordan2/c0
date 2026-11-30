@@ -736,6 +736,33 @@ pub async fn traverse_symmetric_inbound(
     Ok(names)
 }
 
+// Constrain the traversal to knowledge labels and exclude bookkeeping edges,
+// and cap the result set. A bare `-[*1..depth]->(connected)` matches any
+// label over any relationship type with no cap, which both leaks non-knowledge
+// nodes into walks and is a latency risk on a dense graph.
+pub fn traverse_cypher(depth: u32, temporal_clause: &str) -> String {
+    format!(
+        "MATCH (start:Concept {{name: $start}})-[rels*1..{depth}]->(connected) \
+         WHERE start.namespace IN $namespaces AND connected.namespace IN $namespaces \
+         AND (connected:Concept OR connected:KnowledgePatch) \
+         AND none(r IN rels WHERE type(r) IN $deny_rels){temporal_clause} \
+         WITH connected.name AS name \
+         WITH DISTINCT name \
+         RETURN name \
+         LIMIT $limit"
+    )
+}
+
+pub fn dedupe_names(names: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(names.len());
+    for name in names {
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
 pub async fn traverse_temporal(
     graph: &Graph,
     start: &str,
@@ -744,20 +771,7 @@ pub async fn traverse_temporal(
     temporal: &TemporalQuery,
     limit: i64,
 ) -> Result<Vec<String>> {
-    let temporal_clause = temporal.build_and_clause("connected");
-
-    // Constrain the traversal to knowledge labels and exclude bookkeeping edges,
-    // and cap the result set. A bare `-[*1..depth]->(connected)` matches any
-    // label over any relationship type with no cap, which both leaks non-knowledge
-    // nodes into walks and is a latency risk on a dense graph.
-    let cypher = format!(
-        "MATCH (start:Concept {{name: $start}})-[rels*1..{depth}]->(connected) \
-         WHERE start.namespace IN $namespaces AND connected.namespace IN $namespaces \
-         AND (connected:Concept OR connected:KnowledgePatch) \
-         AND none(r IN rels WHERE type(r) IN $deny_rels){temporal_clause} \
-         RETURN DISTINCT connected.name AS name \
-         LIMIT $limit"
-    );
+    let cypher = traverse_cypher(depth, &temporal.build_and_clause("connected"));
     let deny_rels: Vec<String> = WALK_DENY_RELS.iter().map(|s| (*s).to_string()).collect();
     let mut result = graph
         .execute(
@@ -775,7 +789,7 @@ pub async fn traverse_temporal(
             names.push(name);
         }
     }
-    Ok(names)
+    Ok(dedupe_names(names))
 }
 
 pub async fn find_pattern(graph: &Graph, pattern: &str) -> Result<Vec<String>> {
@@ -4453,6 +4467,46 @@ mod tests {
             vec!["a".to_string(), "b".to_string()]
         );
         assert!(connections_with_fallback(Vec::new(), Vec::new(), 200).is_empty());
+    }
+
+    #[test]
+    fn traverse_cypher_projects_the_name_into_its_own_step_before_distinct() {
+        let cypher = traverse_cypher(2, "");
+
+        assert!(cypher.contains(
+            "WITH connected.name AS name \
+             WITH DISTINCT name \
+             RETURN name \
+             LIMIT $limit"
+        ));
+        assert!(!cypher.contains("RETURN DISTINCT"));
+        assert!(!cypher.contains("WITH DISTINCT connected.name"));
+    }
+
+    #[test]
+    fn traverse_cypher_keeps_the_temporal_clause_and_depth() {
+        let cypher = traverse_cypher(3, " AND connected.valid_at <= $as_of");
+
+        assert!(cypher.contains("-[rels*1..3]->(connected)"));
+        assert!(cypher.contains(" AND connected.valid_at <= $as_of"));
+    }
+
+    #[test]
+    fn dedupe_names_collapses_repeats_and_keeps_first_seen_order() {
+        let rows = vec![
+            "claude-remote-handoff".to_string(),
+            "ai-tooling".to_string(),
+            "claude-remote-handoff".to_string(),
+        ];
+
+        assert_eq!(
+            dedupe_names(rows),
+            vec![
+                "claude-remote-handoff".to_string(),
+                "ai-tooling".to_string()
+            ]
+        );
+        assert!(dedupe_names(Vec::new()).is_empty());
     }
 
     #[test]
