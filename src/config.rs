@@ -621,7 +621,30 @@ pub fn detect_namespace() -> NamespaceContext {
         Err(_) => return NamespaceContext::global(),
     };
 
-    let mut dir = cwd;
+    detect_namespace_from(&cwd)
+}
+
+pub fn detect_namespace_from(start: &Path) -> NamespaceContext {
+    let home_c0 = dirs::home_dir().map(|h| h.join(".c0"));
+    let upward = find_config_upward(start);
+    let found_a_project = upward
+        .as_ref()
+        .is_some_and(|(c0_dir, _)| Some(c0_dir) != home_c0.as_ref());
+
+    let found = if found_a_project {
+        upward
+    } else {
+        worktree_sibling_config(start).or(upward)
+    };
+
+    match found {
+        Some((c0_dir, config)) => context_from(&c0_dir, config),
+        None => NamespaceContext::global(),
+    }
+}
+
+fn find_config_upward(start: &Path) -> Option<(PathBuf, ProjectConfig)> {
+    let mut dir = start.to_path_buf();
     loop {
         let c0_dir = dir.join(".c0");
         let config_file = c0_dir.join("config.toml");
@@ -629,30 +652,104 @@ pub fn detect_namespace() -> NamespaceContext {
         if config_file.exists()
             && let Ok(config) = read_config(&config_file)
         {
-            let (parent_dirs, parent_namespaces) =
-                resolve_parent_chain(config.parent_namespace.as_deref(), &c0_dir);
-
-            let mut namespaces = vec![config.namespace.clone()];
-            namespaces.extend(parent_namespaces);
-            if config.inherit_global && !namespaces.contains(&"global".to_string()) {
-                namespaces.push("global".to_string());
-            }
-
-            return NamespaceContext {
-                namespace: config.namespace,
-                project_dir: Some(c0_dir),
-                parent_dirs,
-                namespaces,
-                project_type: config.project_type,
-            };
+            return Some((c0_dir, config));
         }
 
         if !dir.pop() {
-            break;
+            return None;
         }
     }
+}
 
-    NamespaceContext::global()
+fn context_from(c0_dir: &Path, config: ProjectConfig) -> NamespaceContext {
+    let (parent_dirs, parent_namespaces) =
+        resolve_parent_chain(config.parent_namespace.as_deref(), c0_dir);
+
+    let mut namespaces = vec![config.namespace.clone()];
+    namespaces.extend(parent_namespaces);
+    if config.inherit_global && !namespaces.contains(&"global".to_string()) {
+        namespaces.push("global".to_string());
+    }
+
+    NamespaceContext {
+        namespace: config.namespace,
+        project_dir: Some(c0_dir.to_path_buf()),
+        parent_dirs,
+        namespaces,
+        project_type: config.project_type,
+    }
+}
+
+fn worktree_sibling_config(start: &Path) -> Option<(PathBuf, ProjectConfig)> {
+    let roots = git_worktree_roots(start)?;
+
+    let configs: Vec<(PathBuf, ProjectConfig)> = roots
+        .into_iter()
+        .filter_map(|root| {
+            let c0_dir = root.join(".c0");
+            let config_file = c0_dir.join("config.toml");
+            read_config(&config_file).ok().map(|c| (c0_dir, c))
+        })
+        .collect();
+
+    let (_, first) = configs.first()?;
+    if configs.iter().any(|(_, c)| c.namespace != first.namespace) {
+        return None;
+    }
+
+    configs.into_iter().next()
+}
+
+fn git_worktree_roots(start: &Path) -> Option<Vec<PathBuf>> {
+    let common_dir = git_common_dir(start)?;
+
+    let mut roots = Vec::new();
+    if common_dir.file_name() == Some(std::ffi::OsStr::new(".git"))
+        && let Some(main_root) = common_dir.parent()
+    {
+        roots.push(main_root.to_path_buf());
+    }
+
+    let mut linked: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(common_dir.join("worktrees")) {
+        for entry in entries.flatten() {
+            if let Ok(gitdir) = std::fs::read_to_string(entry.path().join("gitdir"))
+                && let Some(root) = Path::new(gitdir.trim()).parent()
+            {
+                linked.push(root.to_path_buf());
+            }
+        }
+    }
+    linked.sort();
+    roots.extend(linked);
+
+    if roots.is_empty() { None } else { Some(roots) }
+}
+
+fn git_common_dir(start: &Path) -> Option<PathBuf> {
+    let mut dir = start.to_path_buf();
+    loop {
+        let dot_git = dir.join(".git");
+        if dot_git.is_dir() {
+            return Some(dot_git);
+        }
+        if dot_git.is_file()
+            && let Ok(contents) = std::fs::read_to_string(&dot_git)
+            && let Some(gitdir) = contents.trim().strip_prefix("gitdir:")
+        {
+            return Path::new(gitdir.trim())
+                .parent()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf);
+        }
+        if dir.join("worktrees").is_dir() && dir.join("HEAD").is_file() {
+            return Some(dir);
+        }
+
+        if !dir.pop() {
+            return None;
+        }
+    }
 }
 
 fn resolve_parent_chain(
@@ -986,6 +1083,130 @@ mod tests {
         let t = project_neo4j_target_from(&root).unwrap();
         assert_eq!(t.password().unwrap().as_deref(), Some("s3cret"));
         assert_eq!(t.user, None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn write_bare_repo(root: &Path, worktrees: &[&str]) {
+        std::fs::create_dir_all(root.join("worktrees")).unwrap();
+        std::fs::write(root.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        for wt in worktrees {
+            let wt_root = root.join(wt);
+            std::fs::create_dir_all(&wt_root).unwrap();
+            std::fs::write(
+                wt_root.join(".git"),
+                format!("gitdir: {}\n", root.join("worktrees").join(wt).display()),
+            )
+            .unwrap();
+            std::fs::create_dir_all(root.join("worktrees").join(wt)).unwrap();
+            std::fs::write(
+                root.join("worktrees").join(wt).join("gitdir"),
+                format!("{}\n", wt_root.join(".git").display()),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn sibling_worktree_inherits_the_repository_namespace() {
+        let root = scratch_dir("wt-sibling");
+        let repo = root.join("repo");
+        write_bare_repo(&repo, &["main", "feature"]);
+        write_c0(&repo.join("main"), "namespace = \"proj\"\n");
+
+        let ctx = detect_namespace_from(&repo.join("feature"));
+        assert_eq!(ctx.namespace, "proj");
+        assert_eq!(ctx.project_dir, Some(repo.join("main/.c0")));
+        assert_eq!(
+            ctx.namespaces,
+            vec!["proj".to_string(), "global".to_string()]
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bare_repository_root_resolves_through_its_worktrees() {
+        let root = scratch_dir("wt-bare-root");
+        let repo = root.join("repo");
+        write_bare_repo(&repo, &["main", "feature"]);
+        write_c0(&repo.join("main"), "namespace = \"proj\"\n");
+
+        let ctx = detect_namespace_from(&repo);
+        assert_eq!(ctx.namespace, "proj");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn linked_worktree_resolves_through_the_main_checkout() {
+        let root = scratch_dir("wt-main-checkout");
+        let repo = root.join("repo");
+        let git_dir = repo.join(".git");
+        write_bare_repo(&git_dir, &[]);
+        let wt_root = root.join("feature");
+        std::fs::create_dir_all(&wt_root).unwrap();
+        std::fs::write(
+            wt_root.join(".git"),
+            format!("gitdir: {}\n", git_dir.join("worktrees/feature").display()),
+        )
+        .unwrap();
+        std::fs::create_dir_all(git_dir.join("worktrees/feature")).unwrap();
+        std::fs::write(
+            git_dir.join("worktrees/feature/gitdir"),
+            format!("{}\n", wt_root.join(".git").display()),
+        )
+        .unwrap();
+        write_c0(&repo, "namespace = \"proj\"\n");
+
+        let ctx = detect_namespace_from(&wt_root);
+        assert_eq!(ctx.namespace, "proj");
+        assert_eq!(ctx.project_dir, Some(repo.join(".c0")));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_config_below_the_worktree_root_still_wins() {
+        let root = scratch_dir("wt-nested-wins");
+        let repo = root.join("repo");
+        write_bare_repo(&repo, &["main", "feature"]);
+        write_c0(&repo.join("main"), "namespace = \"proj\"\n");
+        let nested = repo.join("feature/packages/inner");
+        std::fs::create_dir_all(&nested).unwrap();
+        write_c0(&nested, "namespace = \"inner\"\n");
+
+        let ctx = detect_namespace_from(&nested);
+        assert_eq!(ctx.namespace, "inner");
+        assert_eq!(ctx.project_dir, Some(nested.join(".c0")));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn worktrees_that_disagree_do_not_resolve_a_namespace() {
+        let root = scratch_dir("wt-disagree");
+        let repo = root.join("repo");
+        write_bare_repo(&repo, &["main", "other", "feature"]);
+        write_c0(&repo.join("main"), "namespace = \"proj\"\n");
+        write_c0(&repo.join("other"), "namespace = \"rival\"\n");
+
+        let ctx = detect_namespace_from(&repo.join("feature"));
+        assert_eq!(ctx.namespace, "global");
+        assert_eq!(ctx.project_dir, None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_directory_in_no_repository_is_global() {
+        let root = scratch_dir("wt-no-repo");
+        let plain = root.join("plain/deeper");
+        std::fs::create_dir_all(&plain).unwrap();
+
+        let ctx = detect_namespace_from(&plain);
+        assert_eq!(ctx.namespace, "global");
+        assert_eq!(ctx.project_dir, None);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
