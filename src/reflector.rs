@@ -717,6 +717,8 @@ async fn classify_query_ollama(
 
 const CLASSIFY_SCHEMA: &str = r#"{"type":"object","properties":{"decision":{"type":"string","enum":["COMMIT","DISCARD","QUEUE"]},"reason":{"type":"string"}},"required":["decision","reason"],"additionalProperties":false}"#;
 
+pub(crate) const CLASSIFY_SYSTEM_CONTEXT: &str = "You are the c0 knowledge curator. You help classify dead-end queries from a knowledge graph system, deciding which should become new concepts (COMMIT), which are noise (DISCARD), and which need human review (QUEUE).";
+
 async fn classify_query_llm(
     llm: &LlmClient,
     query: &str,
@@ -728,8 +730,7 @@ async fn classify_query_llm(
         .replace("{namespace}", namespace)
         .replace("{context}", context.unwrap_or("(none provided)"));
 
-    let system_context = "You are the c0 knowledge curator. You help classify dead-end queries from a knowledge graph system, deciding which should become new concepts (COMMIT), which are noise (DISCARD), and which need human review (QUEUE).";
-    let full_prompt = format!("{system_context}\n\n{prompt}");
+    let full_prompt = format!("{CLASSIFY_SYSTEM_CONTEXT}\n\n{prompt}");
 
     // Classification is stateless: each dead end is independent, so we do NOT
     // resume a persisted Claude session. The old `--resume` path replayed an

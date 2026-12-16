@@ -377,6 +377,12 @@ pub async fn index_sessions() -> Result<()> {
                             .as_deref()
                             .unwrap_or("No prompt")
                             .to_string();
+
+                        if graph::is_c0_agent_prompt(&first_prompt) {
+                            skipped += 1;
+                            continue;
+                        }
+
                         let cwd = entry.project_path.as_deref().unwrap_or("").to_string();
 
                         let session = Session {
@@ -445,6 +451,11 @@ pub async fn index_sessions() -> Result<()> {
 
             let first_prompt = parse_first_prompt_from_jsonl(&jsonl_path)
                 .unwrap_or_else(|| "No prompt".to_string());
+
+            if graph::is_c0_agent_prompt(&first_prompt) {
+                skipped += 1;
+                continue;
+            }
 
             let (cwd, git_branch, is_sidechain) = parse_session_metadata_from_jsonl(&jsonl_path)
                 .unwrap_or_else(|| (String::new(), None, None));
@@ -1368,6 +1379,13 @@ pub async fn extract_all(force: bool, skip_sidechains: bool) -> Result<ExtractSt
                 .copied();
 
             if !force && stored_mtime == current_mtime && current_mtime.is_some() {
+                stats.sessions_skipped += 1;
+                continue;
+            }
+
+            if parse_first_prompt_from_jsonl(&path)
+                .is_some_and(|prompt| graph::is_c0_agent_prompt(&prompt))
+            {
                 stats.sessions_skipped += 1;
                 continue;
             }
@@ -2529,6 +2547,34 @@ mod enrichment_tests {
         ];
         // Generous budget keeps every turn, in order.
         assert_eq!(select_salient_turn_indices(&turns, 10_000), vec![0, 1, 2]);
+    }
+
+    fn write_transcript(dir: &Path, name: &str, first_prompt: &str) -> PathBuf {
+        let path = dir.join(format!("{name}.jsonl"));
+        let line = serde_json::json!({
+            "type": "user",
+            "cwd": "/home/u/project",
+            "message": {"role": "user", "content": first_prompt},
+        });
+        std::fs::write(&path, format!("{line}\n")).expect("write transcript");
+        path
+    }
+
+    #[test]
+    fn a_transcript_of_c0s_own_run_is_recognised_from_disk() {
+        let dir = scratch_dir("agent-transcript");
+        let own = write_transcript(
+            &dir,
+            "own",
+            "You are a knowledge curator. Extract distinct technology concepts, libraries",
+        );
+        let human = write_transcript(&dir, "human", "fix the announcement bar on mobile");
+
+        let own_prompt = parse_first_prompt_from_jsonl(&own).expect("own prompt");
+        let human_prompt = parse_first_prompt_from_jsonl(&human).expect("human prompt");
+
+        assert!(graph::is_c0_agent_prompt(&own_prompt));
+        assert!(!graph::is_c0_agent_prompt(&human_prompt));
     }
 
     fn scratch_dir(label: &str) -> PathBuf {
