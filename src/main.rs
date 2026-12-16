@@ -949,6 +949,7 @@ fn log_dead_end(command: &str, query: &str, namespace: &str, context: Option<&st
 enum EmptyWalk {
     KnowledgeGap,
     OrphanedConcept,
+    PatchMatch,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -974,7 +975,9 @@ fn classify_empty_walk(
     patch_count: usize,
     concept_resolved: bool,
 ) -> EmptyWalk {
-    if concept_resolved || patch_count > 0 || resolved_via != "exact" {
+    if resolved_via == "patch" {
+        EmptyWalk::PatchMatch
+    } else if concept_resolved || patch_count > 0 || resolved_via != "exact" {
         EmptyWalk::OrphanedConcept
     } else {
         EmptyWalk::KnowledgeGap
@@ -1927,34 +1930,35 @@ async fn main() -> Result<()> {
             )
             .await?;
 
-            const FULLTEXT_COMMIT_SCORE: f32 = 50.0;
+            let mut patch_owner: Option<String> = None;
+            let mut patch_match: Option<String> = None;
+            if patches.is_empty()
+                && connected.is_empty()
+                && let Some(patch) =
+                    graph::patch_by_name(&graph_conn, &start, &ctx.namespaces, &temporal).await?
+            {
+                patch_owner =
+                    graph::concept_for_patch_name(&graph_conn, &start, &ctx.namespaces, &temporal)
+                        .await?;
+                match patch_owner {
+                    Some(ref owner) => println!("(patch: '{start}' -> patch of '{owner}')"),
+                    None => println!("(patch: '{start}')"),
+                }
+                resolved_via = "patch";
+                patches = vec![patch];
+            }
+
             let mut ft_fallback: Option<(String, f32)> = None;
             if patches.is_empty() && connected.is_empty() {
                 let ft_matches =
                     graph::search_concepts_fulltext(&graph_conn, &start, 5, &ctx.namespaces)
                         .await?;
-                let query_terms: Vec<String> = start
-                    .split(|c: char| c.is_whitespace() || c == '-')
-                    .filter(|t| !t.is_empty())
-                    .map(str::to_lowercase)
-                    .collect();
-                let term_hits = |name: &str| {
-                    let name_lower = name.to_lowercase();
-                    query_terms
-                        .iter()
-                        .filter(|t| name_lower.contains(t.as_str()))
-                        .count()
-                };
-                let best = ft_matches
-                    .iter()
-                    .find(|r| term_hits(&r.name) > query_terms.len() / 2);
+                let best = graph::fulltext_entry(&start, &ft_matches);
                 if let Some(best) = best {
-                    if term_hits(&best.name) == query_terms.len()
-                        || best.similarity >= FULLTEXT_COMMIT_SCORE
-                    {
+                    if best.commit {
                         println!(
                             "(fulltext: '{start}' -> '{}' [score: {:.2}])",
-                            best.name, best.similarity
+                            best.name, best.score
                         );
                         concept = best.name.clone();
                         resolved_via = "fulltext";
@@ -1975,7 +1979,7 @@ async fn main() -> Result<()> {
                         )
                         .await?;
                     } else {
-                        ft_fallback = Some((best.name.clone(), best.similarity));
+                        ft_fallback = Some((best.name.clone(), best.score));
                     }
                 }
             }
@@ -2002,25 +2006,16 @@ async fn main() -> Result<()> {
                         .unwrap_or_default();
 
                         const WALK_ENTRY_FANOUT: usize = 3;
-                        let confident = graph::confident_entries(
-                            &similar,
-                            &start,
-                            graph::EntryGate {
-                                min_cosine: semantic_config.walk_entry_threshold,
-                                min_cosine_with_keyword: semantic_config
-                                    .walk_entry_keyword_threshold,
-                            },
-                            WALK_ENTRY_FANOUT,
-                        );
+                        let gate = graph::EntryGate {
+                            min_cosine: semantic_config.walk_entry_threshold,
+                            min_cosine_with_keyword: semantic_config.walk_entry_keyword_threshold,
+                        };
+                        let confident =
+                            graph::confident_entries(&similar, &start, gate, WALK_ENTRY_FANOUT);
                         if confident.is_empty()
-                            && let Some(closest) = graph::closest_candidate(&similar)
+                            && let Some(closest) = graph::closest_candidate(&similar, gate)
                         {
-                            println!(
-                                "(hybrid: no confident match for '{start}'; closest '{}' [cos: {:.3} < {:.3}])",
-                                closest.name,
-                                closest.cosine.unwrap_or(0.0),
-                                semantic_config.walk_entry_threshold
-                            );
+                            println!("{}", graph::entry_rejection_note(&start, closest, gate));
                         }
                         if let Some(best) = confident.first() {
                             concept = best.name.clone();
@@ -2106,6 +2101,64 @@ async fn main() -> Result<()> {
                 }
             }
 
+            let inbound = graph::traverse_symmetric_inbound(
+                &graph_conn,
+                &concept,
+                &ctx.namespaces,
+                &temporal,
+                walk_limit,
+            )
+            .await
+            .unwrap_or_default();
+            connected = graph::merge_symmetric_connections(connected, inbound, walk_limit as usize);
+
+            let pf_matches =
+                graph::search_patches_fulltext(&graph_conn, &start, 25, &ctx.namespaces, &temporal)
+                    .await
+                    .unwrap_or_default();
+            let shown: Vec<String> = patches.iter().map(|p| p.name.clone()).collect();
+            let gap = patches.is_empty()
+                && connected.is_empty()
+                && !graph::concept_exists(&graph_conn, &concept, &ctx.namespaces).await?;
+            if let Some((best, role)) =
+                graph::patch_fulltext_surface(&start, &pf_matches, &shown, gap)
+                && let Some(patch) =
+                    graph::patch_by_name(&graph_conn, &best.name, &ctx.namespaces, &temporal)
+                        .await
+                        .unwrap_or_default()
+            {
+                let owner = graph::concept_for_patch_name(
+                    &graph_conn,
+                    &best.name,
+                    &ctx.namespaces,
+                    &temporal,
+                )
+                .await
+                .unwrap_or_default();
+                let relation = match role {
+                    graph::PatchRole::Entry => "->",
+                    graph::PatchRole::Additional => "also matches",
+                };
+                match owner {
+                    Some(ref o) => println!(
+                        "(patch-fulltext: '{start}' {relation} '{}' [score: {:.2}, patch of \
+                         '{o}'])",
+                        best.name, best.score
+                    ),
+                    None => println!(
+                        "(patch-fulltext: '{start}' {relation} '{}' [score: {:.2}])",
+                        best.name, best.score
+                    ),
+                }
+                if role == graph::PatchRole::Entry {
+                    concept = best.name.clone();
+                    resolved_via = "patch";
+                    patch_match = Some(best.name.clone());
+                    patch_owner = owner;
+                }
+                patches.push(patch);
+            }
+
             let walk_session = get_session_id();
             let patch_count = patches.len();
             if !patches.is_empty() {
@@ -2123,20 +2176,6 @@ async fn main() -> Result<()> {
                     print_patch_body(&patch);
                 }
                 println!("---");
-            }
-
-            if connected.is_empty() {
-                let inbound = graph::traverse_symmetric_inbound(
-                    &graph_conn,
-                    &concept,
-                    &ctx.namespaces,
-                    &temporal,
-                    walk_limit,
-                )
-                .await
-                .unwrap_or_default();
-                connected =
-                    graph::connections_with_fallback(connected, inbound, walk_limit as usize);
             }
 
             if connected.is_empty() {
@@ -2164,6 +2203,18 @@ async fn main() -> Result<()> {
                          has no edges to traverse)",
                         ctx.namespaces
                     );
+                } else if outcome == EmptyWalk::PatchMatch {
+                    let matched = patch_match.as_deref().unwrap_or(&start);
+                    match patch_owner {
+                        Some(ref owner) => println!(
+                            "(patch match, not a knowledge gap: '{matched}' is a patch of \
+                             '{owner}')"
+                        ),
+                        None => println!(
+                            "(patch match, not a knowledge gap: '{matched}' is a patch with no \
+                             owning concept)"
+                        ),
+                    }
                 }
             } else {
                 let semantic_config = config::SemanticConfig::load();
@@ -3612,20 +3663,17 @@ async fn main() -> Result<()> {
             let mut unknown_concepts = Vec::new();
 
             for concept in &concepts {
-                let search_results =
+                let substring_hits =
                     graph::search_concepts(&graph_conn, concept, &ctx.namespaces).await?;
-                let has_match = search_results.iter().any(|r| {
-                    let r_lower = r.to_lowercase();
-                    r_lower == *concept || r_lower.contains(concept) || concept.contains(&r_lower)
-                });
-                if has_match {
-                    if let Some(best_match) = search_results.first() {
-                        known_concepts.push(best_match.clone());
-                    } else {
-                        known_concepts.push(concept.clone());
-                    }
+                let fulltext_hits = if substring_hits.is_empty() {
+                    graph::search_concepts_fulltext(&graph_conn, concept, 5, &ctx.namespaces)
+                        .await?
                 } else {
-                    unknown_concepts.push(concept.clone());
+                    Vec::new()
+                };
+                match graph::classify_extracted_concept(concept, &substring_hits, &fulltext_hits) {
+                    graph::ExtractedConcept::Known(name) => known_concepts.push(name),
+                    graph::ExtractedConcept::Gap => unknown_concepts.push(concept.clone()),
                 }
             }
 
@@ -4151,6 +4199,19 @@ mod tests {
                 "{via} matched a real node, so it cannot be a knowledge gap"
             );
         }
+    }
+
+    #[test]
+    fn a_patch_name_match_is_reported_as_a_patch_not_a_gap_or_an_orphan() {
+        assert_eq!(
+            classify_empty_walk("patch", 1, false),
+            EmptyWalk::PatchMatch
+        );
+        assert_eq!(
+            classify_empty_walk("patch", 0, false),
+            EmptyWalk::PatchMatch
+        );
+        assert_eq!(classify_empty_walk("patch", 1, true), EmptyWalk::PatchMatch);
     }
 
     #[test]
