@@ -2986,6 +2986,30 @@ pub async fn export_all_relationships(
     Ok(rels)
 }
 
+pub const C0_AGENT_PROMPT_SIGNATURES: &[&str] = &[
+    "You are a knowledge curator.",
+    "You are the c0 knowledge curator.",
+    "Extract 1-3 specific technology concepts from this prompt",
+    "# c0 Reflector Daemon",
+];
+
+#[cfg(feature = "sessions")]
+pub fn is_c0_agent_prompt(first_prompt: &str) -> bool {
+    let trimmed = first_prompt.trim_start();
+    C0_AGENT_PROMPT_SIGNATURES
+        .iter()
+        .any(|sig| trimmed.starts_with(sig))
+}
+
+fn agent_prompt_signatures() -> Vec<&'static str> {
+    C0_AGENT_PROMPT_SIGNATURES.to_vec()
+}
+
+#[cfg(feature = "sessions")]
+fn session_vector_candidate_k(limit: usize) -> i64 {
+    limit.saturating_mul(500).clamp(5_000, 10_000) as i64
+}
+
 #[cfg(feature = "sessions")]
 pub async fn add_session(
     graph: &Graph,
@@ -3046,17 +3070,11 @@ pub async fn add_session(
 }
 
 #[cfg(feature = "sessions")]
-pub async fn get_sessions(
-    graph: &Graph,
-    namespaces: &[String],
-    limit: usize,
-) -> Result<Vec<Session>> {
-    let ns: Vec<&str> = namespaces.iter().map(String::as_str).collect();
-    let filter_ns = !ns.is_empty();
-
-    let cypher = if filter_ns {
+fn session_list_cypher(filter_ns: bool) -> &'static str {
+    if filter_ns {
         "MATCH (s:Session)
          WHERE s.namespace IN $namespaces
+           AND NONE(p IN $agent_prompts WHERE ltrim(s.first_prompt) STARTS WITH p)
          RETURN s.session_id AS session_id, s.slug AS slug, s.cwd AS cwd,
                 s.namespace AS namespace, s.first_prompt AS first_prompt,
                 s.summary AS summary, s.git_branch AS git_branch,
@@ -3066,6 +3084,7 @@ pub async fn get_sessions(
          LIMIT $limit"
     } else {
         "MATCH (s:Session)
+         WHERE NONE(p IN $agent_prompts WHERE ltrim(s.first_prompt) STARTS WITH p)
          RETURN s.session_id AS session_id, s.slug AS slug, s.cwd AS cwd,
                 s.namespace AS namespace, s.first_prompt AS first_prompt,
                 s.summary AS summary, s.git_branch AS git_branch,
@@ -3073,12 +3092,25 @@ pub async fn get_sessions(
                 s.message_count AS message_count, s.is_sidechain AS is_sidechain
          ORDER BY s.created_at DESC
          LIMIT $limit"
-    };
+    }
+}
+
+#[cfg(feature = "sessions")]
+pub async fn get_sessions(
+    graph: &Graph,
+    namespaces: &[String],
+    limit: usize,
+) -> Result<Vec<Session>> {
+    let ns: Vec<&str> = namespaces.iter().map(String::as_str).collect();
+    let filter_ns = !ns.is_empty();
+
+    let cypher = session_list_cypher(filter_ns);
 
     let mut result = graph
         .execute(
             query(cypher)
                 .param("namespaces", ns)
+                .param("agent_prompts", agent_prompt_signatures())
                 .param("limit", limit as i64),
         )
         .await?;
@@ -3106,24 +3138,12 @@ pub async fn get_sessions(
 }
 
 #[cfg(feature = "sessions")]
-pub async fn search_sessions_hybrid(
-    graph: &Graph,
-    query_text: &str,
-    embedding: Option<&[f32]>,
-    limit: usize,
-    namespaces: &[String],
-) -> Result<Vec<(Session, f64)>> {
-    let ns: Vec<&str> = namespaces.iter().map(String::as_str).collect();
-    let filter_ns = !ns.is_empty();
-
-    let mut fulltext_results: HashMap<String, (Session, f64)> = HashMap::new();
-    let escaped = query_text.replace('\\', "\\\\").replace('"', "\\\"");
-    let ft_query = format!("{escaped}~");
-
-    let ft_cypher = if filter_ns {
+fn session_fulltext_cypher(filter_ns: bool) -> &'static str {
+    if filter_ns {
         "CALL db.index.fulltext.queryNodes('session_fulltext', $query)
          YIELD node, score
          WHERE node.namespace IN $namespaces
+           AND NONE(p IN $agent_prompts WHERE ltrim(node.first_prompt) STARTS WITH p)
          RETURN node.session_id AS session_id, node.slug AS slug, node.cwd AS cwd,
                 node.namespace AS namespace, node.first_prompt AS first_prompt,
                 node.summary AS summary, node.git_branch AS git_branch,
@@ -3134,6 +3154,7 @@ pub async fn search_sessions_hybrid(
     } else {
         "CALL db.index.fulltext.queryNodes('session_fulltext', $query)
          YIELD node, score
+         WHERE NONE(p IN $agent_prompts WHERE ltrim(node.first_prompt) STARTS WITH p)
          RETURN node.session_id AS session_id, node.slug AS slug, node.cwd AS cwd,
                 node.namespace AS namespace, node.first_prompt AS first_prompt,
                 node.summary AS summary, node.git_branch AS git_branch,
@@ -3141,112 +3162,183 @@ pub async fn search_sessions_hybrid(
                 node.message_count AS message_count, node.is_sidechain AS is_sidechain,
                 score
          LIMIT $limit"
+    }
+}
+
+#[cfg(feature = "sessions")]
+fn session_vector_cypher(filter_ns: bool) -> &'static str {
+    if filter_ns {
+        "CALL db.index.vector.queryNodes('session_embedding', $candidates, $embedding)
+         YIELD node
+         WHERE node.namespace IN $namespaces
+           AND NONE(p IN $agent_prompts WHERE ltrim(node.first_prompt) STARTS WITH p)
+         WITH node, vector.similarity.cosine(node.embedding, $embedding) AS score
+         ORDER BY score DESC
+         LIMIT $limit
+         RETURN node.session_id AS session_id, node.slug AS slug, node.cwd AS cwd,
+                node.namespace AS namespace, node.first_prompt AS first_prompt,
+                node.summary AS summary, node.git_branch AS git_branch,
+                node.created_at AS created_at, node.ended_at AS ended_at,
+                node.message_count AS message_count, node.is_sidechain AS is_sidechain,
+                score"
+    } else {
+        "CALL db.index.vector.queryNodes('session_embedding', $candidates, $embedding)
+         YIELD node
+         WHERE NONE(p IN $agent_prompts WHERE ltrim(node.first_prompt) STARTS WITH p)
+         WITH node, vector.similarity.cosine(node.embedding, $embedding) AS score
+         ORDER BY score DESC
+         LIMIT $limit
+         RETURN node.session_id AS session_id, node.slug AS slug, node.cwd AS cwd,
+                node.namespace AS namespace, node.first_prompt AS first_prompt,
+                node.summary AS summary, node.git_branch AS git_branch,
+                node.created_at AS created_at, node.ended_at AS ended_at,
+                node.message_count AS message_count, node.is_sidechain AS is_sidechain,
+                score"
+    }
+}
+
+#[cfg(feature = "sessions")]
+const SESSION_FUSION_ALPHA: f32 = 0.5;
+#[cfg(feature = "sessions")]
+const SESSION_FUSION_K: f32 = 60.0;
+
+#[cfg(feature = "sessions")]
+fn session_from_row(row: &neo4rs::Row) -> Session {
+    Session {
+        session_id: row.get("session_id").unwrap_or_default(),
+        slug: row.get::<String>("slug").ok().filter(|s| !s.is_empty()),
+        cwd: row.get("cwd").unwrap_or_default(),
+        namespace: row.get("namespace").unwrap_or_default(),
+        first_prompt: row.get("first_prompt").unwrap_or_default(),
+        summary: row.get::<String>("summary").ok().filter(|s| !s.is_empty()),
+        git_branch: row
+            .get::<String>("git_branch")
+            .ok()
+            .filter(|s| !s.is_empty()),
+        created_at: row.get("created_at").unwrap_or_default(),
+        ended_at: row.get::<String>("ended_at").ok().filter(|s| !s.is_empty()),
+        message_count: row.get("message_count").ok(),
+        is_sidechain: row.get("is_sidechain").unwrap_or(false),
+    }
+}
+
+#[cfg(feature = "sessions")]
+fn fuse_session_candidates(
+    query_text: &str,
+    keyword: &[Session],
+    vector: &[Session],
+    limit: usize,
+) -> Vec<(Session, f64)> {
+    let as_results = |rows: &[Session]| -> Vec<SearchResult> {
+        rows.iter()
+            .map(|s| SearchResult {
+                name: s.session_id.clone(),
+                namespace: s.namespace.clone(),
+                description: None,
+                similarity: 0.0,
+            })
+            .collect()
     };
+
+    let fused = reciprocal_rank_fusion(
+        query_text,
+        &as_results(keyword),
+        &as_results(vector),
+        SESSION_FUSION_ALPHA,
+        SESSION_FUSION_K,
+    );
+
+    let by_id: HashMap<&str, &Session> = keyword
+        .iter()
+        .chain(vector.iter())
+        .map(|s| (s.session_id.as_str(), s))
+        .collect();
+    let semantic: HashSet<&str> = vector.iter().map(|s| s.session_id.as_str()).collect();
+
+    let mut ranked: Vec<(Session, f64)> = fused
+        .into_iter()
+        .filter_map(|r| {
+            by_id
+                .get(r.name.as_str())
+                .map(|s| ((*s).clone(), f64::from(r.similarity)))
+        })
+        .collect();
+
+    ranked.sort_by(|a, b| {
+        let a_semantic = semantic.contains(a.0.session_id.as_str());
+        let b_semantic = semantic.contains(b.0.session_id.as_str());
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b_semantic.cmp(&a_semantic))
+            .then_with(|| b.0.created_at.cmp(&a.0.created_at))
+            .then_with(|| a.0.session_id.cmp(&b.0.session_id))
+    });
+    ranked.truncate(limit);
+    ranked
+}
+
+#[cfg(feature = "sessions")]
+pub async fn search_sessions_hybrid(
+    graph: &Graph,
+    query_text: &str,
+    embedding: Option<&[f32]>,
+    limit: usize,
+    namespaces: &[String],
+) -> Result<Vec<(Session, f64)>> {
+    let ns: Vec<&str> = namespaces.iter().map(String::as_str).collect();
+    let filter_ns = !ns.is_empty();
+
+    let mut keyword_rows: Vec<Session> = Vec::new();
+    let escaped = query_text.replace('\\', "\\\\").replace('"', "\\\"");
+    let ft_query = format!("{escaped}~");
+
+    let ft_cypher = session_fulltext_cypher(filter_ns);
 
     if let Ok(mut result) = graph
         .execute(
             query(ft_cypher)
                 .param("query", ft_query.as_str())
                 .param("namespaces", ns.clone())
+                .param("agent_prompts", agent_prompt_signatures())
                 .param("limit", (limit * 2) as i64),
         )
         .await
     {
         while let Ok(Some(row)) = result.next().await {
-            let session_id: String = row.get("session_id").unwrap_or_default();
-            let score: f64 = row.get("score").unwrap_or(0.0);
-            let session = Session {
-                session_id: session_id.clone(),
-                slug: row.get::<String>("slug").ok().filter(|s| !s.is_empty()),
-                cwd: row.get("cwd").unwrap_or_default(),
-                namespace: row.get("namespace").unwrap_or_default(),
-                first_prompt: row.get("first_prompt").unwrap_or_default(),
-                summary: row.get::<String>("summary").ok().filter(|s| !s.is_empty()),
-                git_branch: row
-                    .get::<String>("git_branch")
-                    .ok()
-                    .filter(|s| !s.is_empty()),
-                created_at: row.get("created_at").unwrap_or_default(),
-                ended_at: row.get::<String>("ended_at").ok().filter(|s| !s.is_empty()),
-                message_count: row.get("message_count").ok(),
-                is_sidechain: row.get("is_sidechain").unwrap_or(false),
-            };
-            fulltext_results.insert(session_id, (session, score));
+            keyword_rows.push(session_from_row(&row));
         }
     }
+
+    let mut vector_rows: Vec<Session> = Vec::new();
 
     if let Some(emb) = embedding {
         let embedding_vec: Vec<f64> = emb.iter().map(|&x| f64::from(x)).collect();
 
-        let vec_cypher = if filter_ns {
-            "CALL db.index.vector.queryNodes('session_embedding', $limit, $embedding)
-             YIELD node, score
-             WHERE node.namespace IN $namespaces
-             RETURN node.session_id AS session_id, node.slug AS slug, node.cwd AS cwd,
-                    node.namespace AS namespace, node.first_prompt AS first_prompt,
-                    node.summary AS summary, node.git_branch AS git_branch,
-                    node.created_at AS created_at, node.ended_at AS ended_at,
-                    node.message_count AS message_count, node.is_sidechain AS is_sidechain,
-                    score"
-        } else {
-            "CALL db.index.vector.queryNodes('session_embedding', $limit, $embedding)
-             YIELD node, score
-             RETURN node.session_id AS session_id, node.slug AS slug, node.cwd AS cwd,
-                    node.namespace AS namespace, node.first_prompt AS first_prompt,
-                    node.summary AS summary, node.git_branch AS git_branch,
-                    node.created_at AS created_at, node.ended_at AS ended_at,
-                    node.message_count AS message_count, node.is_sidechain AS is_sidechain,
-                    score"
-        };
+        let vec_cypher = session_vector_cypher(filter_ns);
 
         if let Ok(mut result) = graph
             .execute(
                 query(vec_cypher)
                     .param("embedding", embedding_vec)
                     .param("namespaces", ns)
+                    .param("agent_prompts", agent_prompt_signatures())
+                    .param("candidates", session_vector_candidate_k(limit))
                     .param("limit", (limit * 2) as i64),
             )
             .await
         {
-            let ft_count = fulltext_results.len();
             while let Ok(Some(row)) = result.next().await {
-                let session_id: String = row.get("session_id").unwrap_or_default();
-                let vec_score: f64 = row.get("score").unwrap_or(0.0);
-
-                if let Some(entry) = fulltext_results.get_mut(&session_id) {
-                    entry.1 = (entry.1 + vec_score) / 2.0;
-                } else {
-                    let session = Session {
-                        session_id: session_id.clone(),
-                        slug: row.get::<String>("slug").ok().filter(|s| !s.is_empty()),
-                        cwd: row.get("cwd").unwrap_or_default(),
-                        namespace: row.get("namespace").unwrap_or_default(),
-                        first_prompt: row.get("first_prompt").unwrap_or_default(),
-                        summary: row.get::<String>("summary").ok().filter(|s| !s.is_empty()),
-                        git_branch: row
-                            .get::<String>("git_branch")
-                            .ok()
-                            .filter(|s| !s.is_empty()),
-                        created_at: row.get("created_at").unwrap_or_default(),
-                        ended_at: row.get::<String>("ended_at").ok().filter(|s| !s.is_empty()),
-                        message_count: row.get("message_count").ok(),
-                        is_sidechain: row.get("is_sidechain").unwrap_or(false),
-                    };
-                    let boost = if ft_count > 0 {
-                        vec_score * 0.8
-                    } else {
-                        vec_score
-                    };
-                    fulltext_results.insert(session_id, (session, boost));
-                }
+                vector_rows.push(session_from_row(&row));
             }
         }
     }
 
-    let mut results: Vec<(Session, f64)> = fulltext_results.into_values().collect();
-    results.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    results.truncate(limit);
-    Ok(results)
+    Ok(fuse_session_candidates(
+        query_text,
+        &keyword_rows,
+        &vector_rows,
+        limit,
+    ))
 }
 
 #[cfg(feature = "sessions")]
@@ -3621,6 +3713,112 @@ pub async fn update_session_aggregates(
 }
 
 #[cfg(feature = "sessions")]
+const TURN_FUSION_ALPHA: f32 = 0.5;
+#[cfg(feature = "sessions")]
+const TURN_FUSION_K: f32 = 60.0;
+
+#[cfg(feature = "sessions")]
+fn turn_vector_candidate_k(limit: usize) -> i64 {
+    limit.saturating_mul(1_000).clamp(20_000, 40_000) as i64
+}
+
+#[cfg(feature = "sessions")]
+fn turn_from_row(row: &neo4rs::Row) -> Turn {
+    Turn {
+        turn_id: row.get("turn_id").unwrap_or_default(),
+        session_id: row.get("session_id").unwrap_or_default(),
+        namespace: row.get("namespace").unwrap_or_default(),
+        role: row.get("role").unwrap_or_default(),
+        text: row.get("text").unwrap_or_default(),
+        model: row.get::<String>("model").ok().filter(|s| !s.is_empty()),
+        timestamp: row.get("timestamp").unwrap_or_default(),
+        is_sidechain: row.get("is_sidechain").unwrap_or(false),
+        ..Turn::default()
+    }
+}
+
+#[cfg(feature = "sessions")]
+fn turn_vector_cypher(filter_ns: bool) -> &'static str {
+    if filter_ns {
+        "CALL db.index.vector.queryNodes('turn_embedding', $candidates, $embedding)
+         YIELD node
+         WHERE node.namespace IN $namespaces
+         WITH node, vector.similarity.cosine(node.embedding, $embedding) AS score
+         ORDER BY score DESC
+         LIMIT $limit
+         RETURN node.turn_id AS turn_id, node.session_id AS session_id,
+                node.namespace AS namespace, node.role AS role, node.text AS text,
+                node.model AS model, node.timestamp AS timestamp,
+                node.is_sidechain AS is_sidechain, score"
+    } else {
+        "CALL db.index.vector.queryNodes('turn_embedding', $candidates, $embedding)
+         YIELD node
+         WITH node, vector.similarity.cosine(node.embedding, $embedding) AS score
+         ORDER BY score DESC
+         LIMIT $limit
+         RETURN node.turn_id AS turn_id, node.session_id AS session_id,
+                node.namespace AS namespace, node.role AS role, node.text AS text,
+                node.model AS model, node.timestamp AS timestamp,
+                node.is_sidechain AS is_sidechain, score"
+    }
+}
+
+#[cfg(feature = "sessions")]
+fn fuse_turn_candidates(
+    query_text: &str,
+    keyword: &[Turn],
+    vector: &[Turn],
+    limit: usize,
+) -> Vec<(Turn, f64)> {
+    let as_results = |rows: &[Turn]| -> Vec<SearchResult> {
+        rows.iter()
+            .map(|t| SearchResult {
+                name: t.turn_id.clone(),
+                namespace: t.namespace.clone(),
+                description: None,
+                similarity: 0.0,
+            })
+            .collect()
+    };
+
+    let fused = reciprocal_rank_fusion(
+        query_text,
+        &as_results(keyword),
+        &as_results(vector),
+        TURN_FUSION_ALPHA,
+        TURN_FUSION_K,
+    );
+
+    let by_id: HashMap<&str, &Turn> = keyword
+        .iter()
+        .chain(vector.iter())
+        .map(|t| (t.turn_id.as_str(), t))
+        .collect();
+    let semantic: HashSet<&str> = vector.iter().map(|t| t.turn_id.as_str()).collect();
+
+    let mut ranked: Vec<(Turn, f64)> = fused
+        .into_iter()
+        .filter_map(|r| {
+            by_id
+                .get(r.name.as_str())
+                .map(|t| ((*t).clone(), f64::from(r.similarity)))
+        })
+        .collect();
+
+    ranked.sort_by(|a, b| {
+        let a_semantic = semantic.contains(a.0.turn_id.as_str());
+        let b_semantic = semantic.contains(b.0.turn_id.as_str());
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b_semantic.cmp(&a_semantic))
+            .then_with(|| b.0.timestamp.cmp(&a.0.timestamp))
+            .then_with(|| a.0.turn_id.cmp(&b.0.turn_id))
+    });
+    ranked.truncate(limit);
+    ranked
+}
+
+#[cfg(feature = "sessions")]
 pub async fn search_turns_hybrid(
     graph: &Graph,
     query_text: &str,
@@ -3631,7 +3829,7 @@ pub async fn search_turns_hybrid(
     let ns: Vec<&str> = namespaces.iter().map(String::as_str).collect();
     let filter_ns = !ns.is_empty();
 
-    let mut results: HashMap<String, (Turn, f64)> = HashMap::new();
+    let mut keyword_rows: Vec<Turn> = Vec::new();
     let escaped = query_text.replace('\\', "\\\\").replace('"', "\\\"");
     let ft_query = format!("{escaped}~");
 
@@ -3664,86 +3862,139 @@ pub async fn search_turns_hybrid(
         .await
     {
         while let Ok(Some(row)) = result.next().await {
-            let turn_id: String = row.get("turn_id").unwrap_or_default();
-            let score: f64 = row.get("score").unwrap_or(0.0);
-            let turn = Turn {
-                turn_id: turn_id.clone(),
-                session_id: row.get("session_id").unwrap_or_default(),
-                namespace: row.get("namespace").unwrap_or_default(),
-                role: row.get("role").unwrap_or_default(),
-                text: row.get("text").unwrap_or_default(),
-                model: row.get::<String>("model").ok().filter(|s| !s.is_empty()),
-                timestamp: row.get("timestamp").unwrap_or_default(),
-                is_sidechain: row.get("is_sidechain").unwrap_or(false),
-                ..Turn::default()
-            };
-            results.insert(turn_id, (turn, score));
+            keyword_rows.push(turn_from_row(&row));
         }
     }
+
+    let mut vector_rows: Vec<Turn> = Vec::new();
 
     if let Some(emb) = embedding {
         let embedding_vec: Vec<f64> = emb.iter().map(|&x| f64::from(x)).collect();
 
-        let vec_cypher = if filter_ns {
-            "CALL db.index.vector.queryNodes('turn_embedding', $limit, $embedding)
-             YIELD node, score
-             WHERE node.namespace IN $namespaces
-             RETURN node.turn_id AS turn_id, node.session_id AS session_id,
-                    node.namespace AS namespace, node.role AS role, node.text AS text,
-                    node.model AS model, node.timestamp AS timestamp,
-                    node.is_sidechain AS is_sidechain, score"
-        } else {
-            "CALL db.index.vector.queryNodes('turn_embedding', $limit, $embedding)
-             YIELD node, score
-             RETURN node.turn_id AS turn_id, node.session_id AS session_id,
-                    node.namespace AS namespace, node.role AS role, node.text AS text,
-                    node.model AS model, node.timestamp AS timestamp,
-                    node.is_sidechain AS is_sidechain, score"
-        };
-
         if let Ok(mut result) = graph
             .execute(
-                query(vec_cypher)
+                query(turn_vector_cypher(filter_ns))
                     .param("embedding", embedding_vec)
                     .param("namespaces", ns)
+                    .param("candidates", turn_vector_candidate_k(limit))
                     .param("limit", (limit * 2) as i64),
             )
             .await
         {
-            let ft_count = results.len();
             while let Ok(Some(row)) = result.next().await {
-                let turn_id: String = row.get("turn_id").unwrap_or_default();
-                let vec_score: f64 = row.get("score").unwrap_or(0.0);
-
-                if let Some(entry) = results.get_mut(&turn_id) {
-                    entry.1 = (entry.1 + vec_score) / 2.0;
-                } else {
-                    let turn = Turn {
-                        turn_id: turn_id.clone(),
-                        session_id: row.get("session_id").unwrap_or_default(),
-                        namespace: row.get("namespace").unwrap_or_default(),
-                        role: row.get("role").unwrap_or_default(),
-                        text: row.get("text").unwrap_or_default(),
-                        model: row.get::<String>("model").ok().filter(|s| !s.is_empty()),
-                        timestamp: row.get("timestamp").unwrap_or_default(),
-                        is_sidechain: row.get("is_sidechain").unwrap_or(false),
-                        ..Turn::default()
-                    };
-                    let boost = if ft_count > 0 {
-                        vec_score * 0.8
-                    } else {
-                        vec_score
-                    };
-                    results.insert(turn_id, (turn, boost));
-                }
+                vector_rows.push(turn_from_row(&row));
             }
         }
     }
 
-    let mut out: Vec<(Turn, f64)> = results.into_values().collect();
-    out.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    out.truncate(limit);
-    Ok(out)
+    Ok(fuse_turn_candidates(
+        query_text,
+        &keyword_rows,
+        &vector_rows,
+        limit,
+    ))
+}
+
+#[cfg(feature = "sessions")]
+const REFLECTION_FUSION_ALPHA: f32 = 0.5;
+#[cfg(feature = "sessions")]
+const REFLECTION_FUSION_K: f32 = 60.0;
+
+#[cfg(feature = "sessions")]
+fn reflection_vector_candidate_k(limit: usize) -> i64 {
+    limit.saturating_mul(1_000).clamp(20_000, 40_000) as i64
+}
+
+#[cfg(feature = "sessions")]
+fn reflection_from_row(row: &neo4rs::Row) -> Reflection {
+    Reflection {
+        reflection_id: row.get("reflection_id").unwrap_or_default(),
+        turn_id: row.get("turn_id").unwrap_or_default(),
+        session_id: row.get("session_id").unwrap_or_default(),
+        namespace: row.get("namespace").unwrap_or_default(),
+        text: row.get("text").unwrap_or_default(),
+        signature: None,
+        timestamp: row.get("timestamp").unwrap_or_default(),
+    }
+}
+
+#[cfg(feature = "sessions")]
+fn reflection_vector_cypher(filter_ns: bool) -> &'static str {
+    if filter_ns {
+        "CALL db.index.vector.queryNodes('reflection_embedding', $candidates, $embedding)
+         YIELD node
+         WHERE node.namespace IN $namespaces
+         WITH node, vector.similarity.cosine(node.embedding, $embedding) AS score
+         ORDER BY score DESC
+         LIMIT $limit
+         RETURN node.reflection_id AS reflection_id, node.turn_id AS turn_id,
+                node.session_id AS session_id, node.namespace AS namespace,
+                node.text AS text, node.timestamp AS timestamp, score"
+    } else {
+        "CALL db.index.vector.queryNodes('reflection_embedding', $candidates, $embedding)
+         YIELD node
+         WITH node, vector.similarity.cosine(node.embedding, $embedding) AS score
+         ORDER BY score DESC
+         LIMIT $limit
+         RETURN node.reflection_id AS reflection_id, node.turn_id AS turn_id,
+                node.session_id AS session_id, node.namespace AS namespace,
+                node.text AS text, node.timestamp AS timestamp, score"
+    }
+}
+
+#[cfg(feature = "sessions")]
+fn fuse_reflection_candidates(
+    query_text: &str,
+    keyword: &[Reflection],
+    vector: &[Reflection],
+    limit: usize,
+) -> Vec<(Reflection, f64)> {
+    let as_results = |rows: &[Reflection]| -> Vec<SearchResult> {
+        rows.iter()
+            .map(|r| SearchResult {
+                name: r.reflection_id.clone(),
+                namespace: r.namespace.clone(),
+                description: None,
+                similarity: 0.0,
+            })
+            .collect()
+    };
+
+    let fused = reciprocal_rank_fusion(
+        query_text,
+        &as_results(keyword),
+        &as_results(vector),
+        REFLECTION_FUSION_ALPHA,
+        REFLECTION_FUSION_K,
+    );
+
+    let by_id: HashMap<&str, &Reflection> = keyword
+        .iter()
+        .chain(vector.iter())
+        .map(|r| (r.reflection_id.as_str(), r))
+        .collect();
+    let semantic: HashSet<&str> = vector.iter().map(|r| r.reflection_id.as_str()).collect();
+
+    let mut ranked: Vec<(Reflection, f64)> = fused
+        .into_iter()
+        .filter_map(|r| {
+            by_id
+                .get(r.name.as_str())
+                .map(|refl| ((*refl).clone(), f64::from(r.similarity)))
+        })
+        .collect();
+
+    ranked.sort_by(|a, b| {
+        let a_semantic = semantic.contains(a.0.reflection_id.as_str());
+        let b_semantic = semantic.contains(b.0.reflection_id.as_str());
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b_semantic.cmp(&a_semantic))
+            .then_with(|| b.0.timestamp.cmp(&a.0.timestamp))
+            .then_with(|| a.0.reflection_id.cmp(&b.0.reflection_id))
+    });
+    ranked.truncate(limit);
+    ranked
 }
 
 #[cfg(feature = "sessions")]
@@ -3757,7 +4008,7 @@ pub async fn search_reflections_hybrid(
     let ns: Vec<&str> = namespaces.iter().map(String::as_str).collect();
     let filter_ns = !ns.is_empty();
 
-    let mut results: HashMap<String, (Reflection, f64)> = HashMap::new();
+    let mut keyword_rows: Vec<Reflection> = Vec::new();
     let escaped = query_text.replace('\\', "\\\\").replace('"', "\\\"");
     let ft_query = format!("{escaped}~");
 
@@ -3788,80 +4039,37 @@ pub async fn search_reflections_hybrid(
         .await
     {
         while let Ok(Some(row)) = result.next().await {
-            let rid: String = row.get("reflection_id").unwrap_or_default();
-            let score: f64 = row.get("score").unwrap_or(0.0);
-            let r = Reflection {
-                reflection_id: rid.clone(),
-                turn_id: row.get("turn_id").unwrap_or_default(),
-                session_id: row.get("session_id").unwrap_or_default(),
-                namespace: row.get("namespace").unwrap_or_default(),
-                text: row.get("text").unwrap_or_default(),
-                signature: None,
-                timestamp: row.get("timestamp").unwrap_or_default(),
-            };
-            results.insert(rid, (r, score));
+            keyword_rows.push(reflection_from_row(&row));
         }
     }
+
+    let mut vector_rows: Vec<Reflection> = Vec::new();
 
     if let Some(emb) = embedding {
         let embedding_vec: Vec<f64> = emb.iter().map(|&x| f64::from(x)).collect();
 
-        let vec_cypher = if filter_ns {
-            "CALL db.index.vector.queryNodes('reflection_embedding', $limit, $embedding)
-             YIELD node, score
-             WHERE node.namespace IN $namespaces
-             RETURN node.reflection_id AS reflection_id, node.turn_id AS turn_id,
-                    node.session_id AS session_id, node.namespace AS namespace,
-                    node.text AS text, node.timestamp AS timestamp, score"
-        } else {
-            "CALL db.index.vector.queryNodes('reflection_embedding', $limit, $embedding)
-             YIELD node, score
-             RETURN node.reflection_id AS reflection_id, node.turn_id AS turn_id,
-                    node.session_id AS session_id, node.namespace AS namespace,
-                    node.text AS text, node.timestamp AS timestamp, score"
-        };
-
         if let Ok(mut result) = graph
             .execute(
-                query(vec_cypher)
+                query(reflection_vector_cypher(filter_ns))
                     .param("embedding", embedding_vec)
                     .param("namespaces", ns)
+                    .param("candidates", reflection_vector_candidate_k(limit))
                     .param("limit", (limit * 2) as i64),
             )
             .await
         {
-            let ft_count = results.len();
             while let Ok(Some(row)) = result.next().await {
-                let rid: String = row.get("reflection_id").unwrap_or_default();
-                let vec_score: f64 = row.get("score").unwrap_or(0.0);
-
-                if let Some(entry) = results.get_mut(&rid) {
-                    entry.1 = (entry.1 + vec_score) / 2.0;
-                } else {
-                    let r = Reflection {
-                        reflection_id: rid.clone(),
-                        turn_id: row.get("turn_id").unwrap_or_default(),
-                        session_id: row.get("session_id").unwrap_or_default(),
-                        namespace: row.get("namespace").unwrap_or_default(),
-                        text: row.get("text").unwrap_or_default(),
-                        signature: None,
-                        timestamp: row.get("timestamp").unwrap_or_default(),
-                    };
-                    let boost = if ft_count > 0 {
-                        vec_score * 0.8
-                    } else {
-                        vec_score
-                    };
-                    results.insert(rid, (r, boost));
-                }
+                vector_rows.push(reflection_from_row(&row));
             }
         }
     }
 
-    let mut out: Vec<(Reflection, f64)> = results.into_values().collect();
-    out.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    out.truncate(limit);
-    Ok(out)
+    Ok(fuse_reflection_candidates(
+        query_text,
+        &keyword_rows,
+        &vector_rows,
+        limit,
+    ))
 }
 
 #[cfg(feature = "sessions")]
@@ -3964,6 +4172,28 @@ pub async fn ensure_turn_indexes(graph: &Graph) -> Result<()> {
 }
 
 #[cfg(feature = "sessions")]
+fn unenriched_sessions_cypher(filter_ns: bool) -> &'static str {
+    if filter_ns {
+        "MATCH (s:Session)
+         WHERE s.namespace IN $namespaces
+           AND s.deep_indexed_at IS NOT NULL
+           AND (s.enriched_at IS NULL OR s.enriched_at < s.deep_indexed_at)
+           AND NONE(p IN $agent_prompts WHERE ltrim(s.first_prompt) STARTS WITH p)
+         RETURN s.session_id AS session_id
+         ORDER BY s.deep_indexed_at DESC
+         LIMIT $limit"
+    } else {
+        "MATCH (s:Session)
+         WHERE s.deep_indexed_at IS NOT NULL
+           AND (s.enriched_at IS NULL OR s.enriched_at < s.deep_indexed_at)
+           AND NONE(p IN $agent_prompts WHERE ltrim(s.first_prompt) STARTS WITH p)
+         RETURN s.session_id AS session_id
+         ORDER BY s.deep_indexed_at DESC
+         LIMIT $limit"
+    }
+}
+
+#[cfg(feature = "sessions")]
 pub async fn get_unenriched_sessions(
     graph: &Graph,
     namespaces: &[String],
@@ -3972,27 +4202,13 @@ pub async fn get_unenriched_sessions(
     let ns: Vec<&str> = namespaces.iter().map(String::as_str).collect();
     let filter_ns = !ns.is_empty();
 
-    let cypher = if filter_ns {
-        "MATCH (s:Session)
-         WHERE s.namespace IN $namespaces
-           AND s.deep_indexed_at IS NOT NULL
-           AND (s.enriched_at IS NULL OR s.enriched_at < s.deep_indexed_at)
-         RETURN s.session_id AS session_id
-         ORDER BY s.deep_indexed_at DESC
-         LIMIT $limit"
-    } else {
-        "MATCH (s:Session)
-         WHERE s.deep_indexed_at IS NOT NULL
-           AND (s.enriched_at IS NULL OR s.enriched_at < s.deep_indexed_at)
-         RETURN s.session_id AS session_id
-         ORDER BY s.deep_indexed_at DESC
-         LIMIT $limit"
-    };
+    let cypher = unenriched_sessions_cypher(filter_ns);
 
     let mut result = graph
         .execute(
             query(cypher)
                 .param("namespaces", ns)
+                .param("agent_prompts", agent_prompt_signatures())
                 .param("limit", limit as i64),
         )
         .await?;
@@ -4145,18 +4361,11 @@ pub async fn link_concept_to_session(
     Ok(())
 }
 
-pub async fn get_sessions_for_concept(
-    graph: &Graph,
-    concept_name: &str,
-    namespaces: &[String],
-    limit: usize,
-) -> Result<Vec<(Session, i64)>> {
-    let ns: Vec<&str> = namespaces.iter().map(String::as_str).collect();
-    let filter_ns = !ns.is_empty();
-
-    let cypher = if filter_ns {
+fn sessions_for_concept_cypher(filter_ns: bool) -> &'static str {
+    if filter_ns {
         "MATCH (c:Concept {name: $name})-[r:MENTIONED_IN]->(s:Session)
          WHERE c.namespace IN $namespaces
+           AND NONE(p IN $agent_prompts WHERE ltrim(s.first_prompt) STARTS WITH p)
          RETURN s.session_id AS session_id, s.slug AS slug, s.cwd AS cwd,
                 s.namespace AS namespace, s.first_prompt AS first_prompt,
                 s.summary AS summary, s.git_branch AS git_branch,
@@ -4167,6 +4376,7 @@ pub async fn get_sessions_for_concept(
          LIMIT $limit"
     } else {
         "MATCH (c:Concept {name: $name})-[r:MENTIONED_IN]->(s:Session)
+         WHERE NONE(p IN $agent_prompts WHERE ltrim(s.first_prompt) STARTS WITH p)
          RETURN s.session_id AS session_id, s.slug AS slug, s.cwd AS cwd,
                 s.namespace AS namespace, s.first_prompt AS first_prompt,
                 s.summary AS summary, s.git_branch AS git_branch,
@@ -4175,13 +4385,26 @@ pub async fn get_sessions_for_concept(
                 r.count AS mention_count
          ORDER BY s.created_at DESC
          LIMIT $limit"
-    };
+    }
+}
+
+pub async fn get_sessions_for_concept(
+    graph: &Graph,
+    concept_name: &str,
+    namespaces: &[String],
+    limit: usize,
+) -> Result<Vec<(Session, i64)>> {
+    let ns: Vec<&str> = namespaces.iter().map(String::as_str).collect();
+    let filter_ns = !ns.is_empty();
+
+    let cypher = sessions_for_concept_cypher(filter_ns);
 
     let mut result = graph
         .execute(
             query(cypher)
                 .param("name", concept_name)
                 .param("namespaces", ns)
+                .param("agent_prompts", agent_prompt_signatures())
                 .param("limit", limit as i64),
         )
         .await?;
@@ -4234,6 +4457,209 @@ pub async fn mark_session_enriched(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "sessions")]
+    #[test]
+    fn every_signature_matches_the_prompt_c0_actually_sends() {
+        for prompt in [
+            crate::claude::SESSION_CONCEPT_PROMPT,
+            crate::claude::SESSION_CONCEPT_TOPIC_PROMPT,
+            crate::claude::CONCEPT_EXTRACTION_PROMPT,
+            crate::reflector::CLASSIFY_SYSTEM_CONTEXT,
+        ] {
+            assert!(
+                is_c0_agent_prompt(prompt),
+                "no signature matches: {}",
+                &prompt[..40.min(prompt.len())]
+            );
+        }
+    }
+
+    #[cfg(feature = "sessions")]
+    #[test]
+    fn reflector_daemon_cycle_prompt_is_recognised() {
+        assert!(is_c0_agent_prompt(
+            "# c0 Reflector Daemon - Hourly Cycle\n\nYou are the c0 reflector."
+        ));
+    }
+
+    #[cfg(feature = "sessions")]
+    #[test]
+    fn a_human_prompt_is_not_an_agent_run() {
+        for prompt in [
+            "fix the announcement bar on mobile",
+            "No prompt",
+            "Why did c0 walk return a knowledge curator session?",
+            "Extract the january 11 release notes from the widget repo",
+        ] {
+            assert!(!is_c0_agent_prompt(prompt), "wrongly skipped: {prompt}");
+        }
+    }
+
+    #[cfg(feature = "sessions")]
+    #[test]
+    fn session_reads_exclude_agent_runs() {
+        for cypher in [
+            session_list_cypher(true),
+            session_list_cypher(false),
+            session_fulltext_cypher(true),
+            session_fulltext_cypher(false),
+            session_vector_cypher(true),
+            session_vector_cypher(false),
+            sessions_for_concept_cypher(true),
+            sessions_for_concept_cypher(false),
+            unenriched_sessions_cypher(true),
+            unenriched_sessions_cypher(false),
+        ] {
+            assert!(
+                cypher.contains("$agent_prompts"),
+                "read query without the agent-run filter: {cypher}"
+            );
+        }
+    }
+
+    #[cfg(feature = "sessions")]
+    #[test]
+    fn vector_candidate_pool_leaves_room_for_filtered_rows() {
+        assert_eq!(session_vector_candidate_k(5), 5_000);
+        assert_eq!(session_vector_candidate_k(1), 5_000);
+        assert_eq!(session_vector_candidate_k(1000), 10_000);
+
+        for limit in [1usize, 5, 10, 20] {
+            assert!(
+                session_vector_candidate_k(limit) >= (limit as i64) * 100,
+                "approximate search needs a pool far larger than the rows it returns, \
+                 or the true nearest neighbours never enter the candidate set"
+            );
+        }
+    }
+
+    #[cfg(feature = "sessions")]
+    #[test]
+    fn session_vector_search_rescores_candidates_exactly() {
+        for filter_ns in [true, false] {
+            let cypher = session_vector_cypher(filter_ns);
+
+            assert!(
+                cypher.contains("$candidates, $embedding"),
+                "the index call must take the candidate pool, not the row limit: {cypher}"
+            );
+            assert!(
+                cypher.contains("vector.similarity.cosine(node.embedding, $embedding) AS score"),
+                "quantized index scores order candidates wrongly; rescore exactly: {cypher}"
+            );
+
+            let order_at = cypher.find("ORDER BY score DESC").expect("exact ordering");
+            let limit_at = cypher.find("LIMIT $limit").expect("row limit");
+            assert!(order_at < limit_at, "order before cutting rows: {cypher}");
+
+            if filter_ns {
+                let filter_at = cypher
+                    .find("WHERE node.namespace IN $namespaces")
+                    .expect("namespace filter");
+                assert!(
+                    filter_at < limit_at,
+                    "LIMIT must apply to the filtered rows: {cypher}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "sessions")]
+    fn session_row(id: &str) -> Session {
+        Session {
+            session_id: id.to_string(),
+            slug: None,
+            cwd: String::new(),
+            namespace: "global".to_string(),
+            first_prompt: String::new(),
+            summary: None,
+            git_branch: None,
+            created_at: String::new(),
+            ended_at: None,
+            message_count: None,
+            is_sidechain: false,
+        }
+    }
+
+    #[cfg(feature = "sessions")]
+    #[test]
+    fn semantic_only_session_outranks_weak_keyword_rows() {
+        let keyword: Vec<Session> = (0..20).map(|i| session_row(&format!("kw-{i}"))).collect();
+        let vector = vec![session_row("semantic-best"), session_row("semantic-second")];
+
+        let fused = fuse_session_candidates("video resolutions", &keyword, &vector, 10);
+        let order: Vec<&str> = fused.iter().map(|(s, _)| s.session_id.as_str()).collect();
+
+        let best = order
+            .iter()
+            .position(|id| *id == "semantic-best")
+            .expect("the rank-1 semantic hit must survive fusion");
+        assert!(
+            best <= 1,
+            "a rank-1 semantic hit must not sit below a list of keyword rows: {order:?}"
+        );
+        assert!(
+            order.contains(&"semantic-second"),
+            "every semantic candidate was crowded out by keyword rows: {order:?}"
+        );
+        assert_eq!(fused.len(), 10, "the fused list must still fill the limit");
+    }
+
+    #[cfg(feature = "sessions")]
+    #[test]
+    fn a_tie_between_tiers_goes_to_the_semantic_hit() {
+        let keyword = vec![session_row("fuzzy-keyword-hit")];
+        let vector = vec![session_row("semantic-hit")];
+
+        for _ in 0..8 {
+            let fused = fuse_session_candidates("reflector", &keyword, &vector, 10);
+            let order: Vec<&str> = fused.iter().map(|(s, _)| s.session_id.as_str()).collect();
+            assert_eq!(
+                order,
+                vec!["semantic-hit", "fuzzy-keyword-hit"],
+                "the keyword tier is fuzzy-expanded, so a tie must not be left to hash order"
+            );
+        }
+    }
+
+    #[cfg(feature = "sessions")]
+    #[test]
+    fn a_tie_inside_both_tiers_goes_to_the_newer_session() {
+        let mut newer = session_row("newer");
+        newer.created_at = "2026-06-01T00:00:00Z".to_string();
+        let mut older = session_row("older");
+        older.created_at = "2026-01-01T00:00:00Z".to_string();
+
+        let keyword = vec![newer.clone(), older.clone()];
+        let vector = vec![older, newer];
+
+        for _ in 0..8 {
+            let fused = fuse_session_candidates("q", &keyword, &vector, 10);
+            let order: Vec<&str> = fused.iter().map(|(s, _)| s.session_id.as_str()).collect();
+            assert_eq!(
+                order,
+                vec!["newer", "older"],
+                "swapped ranks score equally, so recency must settle it, not hash order"
+            );
+        }
+    }
+
+    #[cfg(feature = "sessions")]
+    #[test]
+    fn session_in_both_tiers_outranks_either_tier_alone() {
+        let keyword = vec![session_row("both"), session_row("keyword-only")];
+        let vector = vec![session_row("semantic-only"), session_row("both")];
+
+        let fused = fuse_session_candidates("q", &keyword, &vector, 10);
+        let order: Vec<&str> = fused.iter().map(|(s, _)| s.session_id.as_str()).collect();
+
+        assert_eq!(order.first().copied(), Some("both"), "{order:?}");
+        assert!(
+            fused[0].1 > fused[1].1,
+            "a hit in both tiers must score above a single-tier hit: {fused:?}"
+        );
+    }
 
     #[test]
     fn neo4j_location_names_where_the_address_came_from() {
@@ -4683,6 +5109,303 @@ mod tests {
         assert!(
             !refused.contains("did not respond"),
             "a refusal must not be reported as a stall: {refused}"
+        );
+    }
+
+    #[cfg(feature = "sessions")]
+    fn turn_row(id: &str) -> Turn {
+        Turn {
+            turn_id: id.to_string(),
+            session_id: "session".to_string(),
+            namespace: "global".to_string(),
+            role: "assistant".to_string(),
+            text: String::new(),
+            timestamp: String::new(),
+            ..Turn::default()
+        }
+    }
+
+    #[cfg(feature = "sessions")]
+    #[test]
+    fn turn_vector_candidate_pool_leaves_room_for_filtered_rows() {
+        assert_eq!(turn_vector_candidate_k(1), 20_000);
+        assert_eq!(turn_vector_candidate_k(10), 20_000);
+        assert_eq!(turn_vector_candidate_k(1000), 40_000);
+
+        for limit in [1usize, 5, 10, 20] {
+            assert!(
+                turn_vector_candidate_k(limit) >= (limit as i64) * 1_000,
+                "the turn index holds six figures of vectors and the namespace filter runs \
+                 after k, so a pool near the row limit returns almost none of the true \
+                 nearest neighbours"
+            );
+        }
+    }
+
+    #[cfg(feature = "sessions")]
+    #[test]
+    fn turn_vector_search_rescores_candidates_exactly() {
+        for filter_ns in [true, false] {
+            let cypher = turn_vector_cypher(filter_ns);
+
+            assert!(
+                cypher.contains("$candidates, $embedding"),
+                "the index call must take the candidate pool, not the row limit: {cypher}"
+            );
+            assert!(
+                cypher.contains("vector.similarity.cosine(node.embedding, $embedding) AS score"),
+                "quantized index scores order candidates wrongly; rescore exactly: {cypher}"
+            );
+
+            let order_at = cypher.find("ORDER BY score DESC").expect("exact ordering");
+            let limit_at = cypher.find("LIMIT $limit").expect("row limit");
+            assert!(order_at < limit_at, "order before cutting rows: {cypher}");
+
+            if filter_ns {
+                let filter_at = cypher
+                    .find("WHERE node.namespace IN $namespaces")
+                    .expect("namespace filter");
+                assert!(
+                    filter_at < limit_at,
+                    "LIMIT must apply to the filtered rows: {cypher}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "sessions")]
+    #[test]
+    fn semantic_only_turn_outranks_weak_keyword_rows() {
+        let keyword: Vec<Turn> = (0..20).map(|i| turn_row(&format!("kw-{i}"))).collect();
+        let vector = vec![turn_row("semantic-best"), turn_row("semantic-second")];
+
+        let fused = fuse_turn_candidates("neo4j connection refused", &keyword, &vector, 10);
+        let order: Vec<&str> = fused.iter().map(|(t, _)| t.turn_id.as_str()).collect();
+
+        let best = order
+            .iter()
+            .position(|id| *id == "semantic-best")
+            .expect("the rank-1 semantic hit must survive fusion");
+        assert!(
+            best <= 1,
+            "a rank-1 semantic hit must not sit below a list of keyword rows: {order:?}"
+        );
+        assert!(
+            order.contains(&"semantic-second"),
+            "every semantic candidate was crowded out by keyword rows: {order:?}"
+        );
+        assert_eq!(fused.len(), 10, "the fused list must still fill the limit");
+    }
+
+    #[cfg(feature = "sessions")]
+    #[test]
+    fn a_turn_tie_between_tiers_goes_to_the_semantic_hit() {
+        let keyword = vec![turn_row("fuzzy-keyword-hit")];
+        let vector = vec![turn_row("semantic-hit")];
+
+        for _ in 0..8 {
+            let fused = fuse_turn_candidates("reflector", &keyword, &vector, 10);
+            let order: Vec<&str> = fused.iter().map(|(t, _)| t.turn_id.as_str()).collect();
+            assert_eq!(
+                order,
+                vec!["semantic-hit", "fuzzy-keyword-hit"],
+                "the keyword tier is fuzzy-expanded, so a tie must not be left to hash order"
+            );
+        }
+    }
+
+    #[cfg(feature = "sessions")]
+    #[test]
+    fn a_turn_tie_inside_both_tiers_goes_to_the_newer_turn() {
+        let mut newer = turn_row("newer");
+        newer.timestamp = "2026-06-01T00:00:00Z".to_string();
+        let mut older = turn_row("older");
+        older.timestamp = "2026-01-01T00:00:00Z".to_string();
+
+        let keyword = vec![newer.clone(), older.clone()];
+        let vector = vec![older, newer];
+
+        for _ in 0..8 {
+            let fused = fuse_turn_candidates("q", &keyword, &vector, 10);
+            let order: Vec<&str> = fused.iter().map(|(t, _)| t.turn_id.as_str()).collect();
+            assert_eq!(
+                order,
+                vec!["newer", "older"],
+                "swapped ranks score equally, so recency must settle it, not hash order"
+            );
+        }
+    }
+
+    #[cfg(feature = "sessions")]
+    #[test]
+    fn turn_in_both_tiers_outranks_either_tier_alone() {
+        let keyword = vec![turn_row("both"), turn_row("keyword-only")];
+        let vector = vec![turn_row("semantic-only"), turn_row("both")];
+
+        let fused = fuse_turn_candidates("q", &keyword, &vector, 10);
+        let order: Vec<&str> = fused.iter().map(|(t, _)| t.turn_id.as_str()).collect();
+
+        assert_eq!(order.first().copied(), Some("both"), "{order:?}");
+        assert!(
+            fused[0].1 > fused[1].1,
+            "a hit in both tiers must score above a single-tier hit: {fused:?}"
+        );
+    }
+
+    #[cfg(feature = "sessions")]
+    fn reflection_row(id: &str) -> Reflection {
+        Reflection {
+            reflection_id: id.to_string(),
+            turn_id: "turn".to_string(),
+            session_id: "session".to_string(),
+            namespace: "global".to_string(),
+            text: String::new(),
+            signature: None,
+            timestamp: String::new(),
+        }
+    }
+
+    #[cfg(feature = "sessions")]
+    #[test]
+    fn reflection_vector_candidate_pool_covers_the_whole_index() {
+        assert_eq!(reflection_vector_candidate_k(1), 20_000);
+        assert_eq!(reflection_vector_candidate_k(10), 20_000);
+        assert_eq!(reflection_vector_candidate_k(1000), 40_000);
+
+        for limit in [1usize, 5, 10, 20] {
+            assert!(
+                reflection_vector_candidate_k(limit) >= (limit as i64) * 1_000,
+                "the namespace filter runs after k, and the smallest namespaces hold a \
+                 fraction of a percent of the reflection index, so a pool near the row \
+                 limit returns none of their rows"
+            );
+        }
+    }
+
+    #[cfg(feature = "sessions")]
+    #[test]
+    fn reflection_vector_search_rescores_candidates_exactly() {
+        for filter_ns in [true, false] {
+            let cypher = reflection_vector_cypher(filter_ns);
+
+            assert!(
+                cypher.contains("$candidates, $embedding"),
+                "the index call must take the candidate pool, not the row limit: {cypher}"
+            );
+            assert!(
+                cypher.contains("vector.similarity.cosine(node.embedding, $embedding) AS score"),
+                "quantized index scores order candidates wrongly; rescore exactly: {cypher}"
+            );
+
+            let order_at = cypher.find("ORDER BY score DESC").expect("exact ordering");
+            let limit_at = cypher.find("LIMIT $limit").expect("row limit");
+            assert!(order_at < limit_at, "order before cutting rows: {cypher}");
+
+            if filter_ns {
+                let filter_at = cypher
+                    .find("WHERE node.namespace IN $namespaces")
+                    .expect("namespace filter");
+                assert!(
+                    filter_at < limit_at,
+                    "LIMIT must apply to the filtered rows: {cypher}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "sessions")]
+    #[test]
+    fn semantic_only_reflection_outranks_weak_keyword_rows() {
+        let keyword: Vec<Reflection> = (0..20)
+            .map(|i| reflection_row(&format!("kw-{i}")))
+            .collect();
+        let vector = vec![
+            reflection_row("semantic-best"),
+            reflection_row("semantic-second"),
+        ];
+
+        let fused = fuse_reflection_candidates("safari playback failure", &keyword, &vector, 10);
+        let order: Vec<&str> = fused
+            .iter()
+            .map(|(r, _)| r.reflection_id.as_str())
+            .collect();
+
+        let best = order
+            .iter()
+            .position(|id| *id == "semantic-best")
+            .expect("the rank-1 semantic hit must survive fusion");
+        assert!(
+            best <= 1,
+            "a rank-1 semantic hit must not sit below a list of keyword rows: {order:?}"
+        );
+        assert!(
+            order.contains(&"semantic-second"),
+            "every semantic candidate was crowded out by keyword rows: {order:?}"
+        );
+        assert_eq!(fused.len(), 10, "the fused list must still fill the limit");
+    }
+
+    #[cfg(feature = "sessions")]
+    #[test]
+    fn a_reflection_tie_between_tiers_goes_to_the_semantic_hit() {
+        let keyword = vec![reflection_row("fuzzy-keyword-hit")];
+        let vector = vec![reflection_row("semantic-hit")];
+
+        for _ in 0..8 {
+            let fused = fuse_reflection_candidates("reflector", &keyword, &vector, 10);
+            let order: Vec<&str> = fused
+                .iter()
+                .map(|(r, _)| r.reflection_id.as_str())
+                .collect();
+            assert_eq!(
+                order,
+                vec!["semantic-hit", "fuzzy-keyword-hit"],
+                "the keyword tier is fuzzy-expanded, so a tie must not be left to hash order"
+            );
+        }
+    }
+
+    #[cfg(feature = "sessions")]
+    #[test]
+    fn a_reflection_tie_inside_both_tiers_goes_to_the_newer_reflection() {
+        let mut newer = reflection_row("newer");
+        newer.timestamp = "2026-06-01T00:00:00Z".to_string();
+        let mut older = reflection_row("older");
+        older.timestamp = "2026-01-01T00:00:00Z".to_string();
+
+        let keyword = vec![newer.clone(), older.clone()];
+        let vector = vec![older, newer];
+
+        for _ in 0..8 {
+            let fused = fuse_reflection_candidates("q", &keyword, &vector, 10);
+            let order: Vec<&str> = fused
+                .iter()
+                .map(|(r, _)| r.reflection_id.as_str())
+                .collect();
+            assert_eq!(
+                order,
+                vec!["newer", "older"],
+                "swapped ranks score equally, so recency must settle it, not hash order"
+            );
+        }
+    }
+
+    #[cfg(feature = "sessions")]
+    #[test]
+    fn reflection_in_both_tiers_outranks_either_tier_alone() {
+        let keyword = vec![reflection_row("both"), reflection_row("keyword-only")];
+        let vector = vec![reflection_row("semantic-only"), reflection_row("both")];
+
+        let fused = fuse_reflection_candidates("q", &keyword, &vector, 10);
+        let order: Vec<&str> = fused
+            .iter()
+            .map(|(r, _)| r.reflection_id.as_str())
+            .collect();
+
+        assert_eq!(order.first().copied(), Some("both"), "{order:?}");
+        assert!(
+            fused[0].1 > fused[1].1,
+            "a hit in both tiers must score above a single-tier hit: {fused:?}"
         );
     }
 }

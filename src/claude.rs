@@ -1182,7 +1182,7 @@ pub struct ExtractedConcept {
 }
 
 #[cfg(feature = "sessions")]
-const SESSION_CONCEPT_PROMPT: &str = r#"You are a knowledge curator. Extract distinct technology concepts, libraries, frameworks, patterns, methodologies, or domain ideas discussed in this Claude Code session.
+pub(crate) const SESSION_CONCEPT_PROMPT: &str = r#"You are a knowledge curator. Extract distinct technology concepts, libraries, frameworks, patterns, methodologies, or domain ideas discussed in this Claude Code session.
 
 For each concept return:
 - name: lowercase kebab-case identifier (e.g. "rust-async", "neo4j-vector-index", "systemd-timer")
@@ -1213,7 +1213,7 @@ const SESSION_CONCEPT_SCHEMA: &str = r#"{"type":"object","properties":{"concepts
 /// session's own namespace ancestry (self + parents + global) plus the
 /// configured allow-list — the ONLY buckets a concept may be filed under.
 #[cfg(feature = "sessions")]
-const SESSION_CONCEPT_TOPIC_PROMPT: &str = r#"You are a knowledge curator. Extract distinct technology concepts, libraries, frameworks, patterns, methodologies, or domain ideas discussed in this Claude Code session.
+pub(crate) const SESSION_CONCEPT_TOPIC_PROMPT: &str = r#"You are a knowledge curator. Extract distinct technology concepts, libraries, frameworks, patterns, methodologies, or domain ideas discussed in this Claude Code session.
 
 For each concept return:
 - name: lowercase kebab-case identifier (e.g. "rust-async", "neo4j-vector-index", "systemd-timer")
@@ -1262,7 +1262,7 @@ pub fn sanitize_topic_label(raw: Option<&str>) -> Option<String> {
     Some(trimmed)
 }
 
-const CONCEPT_EXTRACTION_PROMPT: &str = r#"Extract 1-3 specific technology concepts from this prompt that would benefit from knowledge lookup.
+pub(crate) const CONCEPT_EXTRACTION_PROMPT: &str = r#"Extract 1-3 specific technology concepts from this prompt that would benefit from knowledge lookup.
 
 Rules:
 - ONLY extract concrete, named technologies, APIs, or tools (e.g., "Shopify", "Redis", "webhooks", "Neo4j")
