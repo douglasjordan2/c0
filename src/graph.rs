@@ -692,16 +692,13 @@ pub fn symmetric_inbound_cypher(temporal_clause: &str) -> String {
     )
 }
 
-pub fn connections_with_fallback(
+pub fn merge_symmetric_connections(
     primary: Vec<String>,
-    fallback: Vec<String>,
+    inbound: Vec<String>,
     limit: usize,
 ) -> Vec<String> {
-    if !primary.is_empty() {
-        return primary;
-    }
     let mut out: Vec<String> = Vec::new();
-    for name in fallback {
+    for name in primary.into_iter().chain(inbound) {
         if out.len() >= limit {
             break;
         }
@@ -999,6 +996,125 @@ pub async fn link_patch(
         )
         .await?;
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchOwner {
+    pub concept: String,
+    pub namespace: String,
+    pub patch_count: usize,
+}
+
+pub fn namespace_rank(namespace: &str, namespaces: &[String]) -> usize {
+    namespaces
+        .iter()
+        .position(|ns| ns == namespace)
+        .unwrap_or(usize::MAX)
+}
+
+pub fn preferred_patch_owner(owners: &[PatchOwner], namespaces: &[String]) -> Option<String> {
+    owners
+        .iter()
+        .min_by_key(|owner| {
+            (
+                namespace_rank(&owner.namespace, namespaces),
+                owner.patch_count,
+                owner.concept.as_str(),
+            )
+        })
+        .map(|owner| owner.concept.clone())
+}
+
+pub fn patch_by_name_cypher(temporal_clause: &str) -> String {
+    format!(
+        "MATCH (p:KnowledgePatch {{name: $name}})
+         WHERE (p.namespace IS NULL OR p.namespace IN $namespaces){temporal_clause}
+         RETURN p.name AS name, p.patch_file AS file, p.content AS content,
+                COALESCE(p.namespace, 'global') AS namespace, p.url AS url"
+    )
+}
+
+pub fn patch_owner_cypher(temporal_clause: &str) -> String {
+    format!(
+        "MATCH (c:Concept)-[:HAS_PATCH|DISCUSSED_IN]->(p:KnowledgePatch {{name: $name}})
+         WHERE c.namespace IN $namespaces AND (p.namespace IS NULL OR p.namespace IN $namespaces){temporal_clause}
+         RETURN c.name AS name, c.namespace AS namespace,
+                count{{ (c)-[:HAS_PATCH|DISCUSSED_IN]->(:KnowledgePatch) }} AS patch_count
+         UNION
+         MATCH (c:Concept)<-[:CORRECTS]-(p:KnowledgePatch {{name: $name}})
+         WHERE c.namespace IN $namespaces AND (p.namespace IS NULL OR p.namespace IN $namespaces){temporal_clause}
+         RETURN c.name AS name, c.namespace AS namespace,
+                count{{ (c)-[:HAS_PATCH|DISCUSSED_IN]->(:KnowledgePatch) }} AS patch_count"
+    )
+}
+
+pub async fn patch_by_name(
+    graph: &Graph,
+    patch_name: &str,
+    namespaces: &[String],
+    temporal: &TemporalQuery,
+) -> Result<Option<Patch>> {
+    let cypher = patch_by_name_cypher(&temporal.build_and_clause("p"));
+
+    let mut result = graph
+        .execute(
+            query(&cypher)
+                .param("name", patch_name)
+                .param("namespaces", namespaces.to_vec()),
+        )
+        .await?;
+
+    let mut found: Vec<Patch> = Vec::new();
+    while let Some(row) = result.next().await? {
+        let name: String = row.get("name").unwrap_or_default();
+        let namespace: String = row
+            .get("namespace")
+            .unwrap_or_else(|_| "global".to_string());
+        found.push(Patch {
+            name,
+            file: row.get("file").ok(),
+            content: row.get("content").ok(),
+            namespace,
+            url: row.get("url").ok(),
+        });
+    }
+
+    Ok(found
+        .into_iter()
+        .min_by_key(|patch| namespace_rank(&patch.namespace, namespaces)))
+}
+
+pub async fn concept_for_patch_name(
+    graph: &Graph,
+    patch_name: &str,
+    namespaces: &[String],
+    temporal: &TemporalQuery,
+) -> Result<Option<String>> {
+    let cypher = patch_owner_cypher(&temporal.build_and_clause("p"));
+
+    let mut result = graph
+        .execute(
+            query(&cypher)
+                .param("name", patch_name)
+                .param("namespaces", namespaces.to_vec()),
+        )
+        .await?;
+
+    let mut owners = Vec::new();
+    while let Some(row) = result.next().await? {
+        if let (Ok(concept), Ok(namespace)) =
+            (row.get::<String>("name"), row.get::<String>("namespace"))
+        {
+            let patch_count = row.get::<i64>("patch_count").unwrap_or(0).max(0) as usize;
+            owners.push(PatchOwner {
+                concept,
+                namespace,
+                patch_count,
+            });
+        }
+    }
+
+    Ok(preferred_patch_owner(&owners, namespaces))
 }
 
 pub async fn get_patches_temporal(
@@ -2477,6 +2593,18 @@ fn build_fulltext_query(input: &str) -> String {
     }
 }
 
+fn concept_fulltext_cypher() -> &'static str {
+    "CALL db.index.fulltext.queryNodes('concept_fulltext', $query)
+     YIELD node, score
+     WHERE node.namespace IN $namespaces
+       AND (node.invalid_at IS NULL OR node.invalid_at > datetime())
+       AND (node.expired_at IS NULL OR node.expired_at > datetime())
+     RETURN node.name AS name, node.namespace AS namespace,
+            node.description AS description, score AS similarity
+     ORDER BY score DESC
+     LIMIT $limit"
+}
+
 pub async fn search_concepts_fulltext(
     graph: &Graph,
     query_text: &str,
@@ -2487,19 +2615,10 @@ pub async fn search_concepts_fulltext(
 
     let result = graph
         .execute(
-            query(
-                "CALL db.index.fulltext.queryNodes('concept_fulltext', $query, {limit: $limit})
-             YIELD node, score
-             WHERE node.namespace IN $namespaces
-               AND (node.invalid_at IS NULL OR node.invalid_at > datetime())
-               AND (node.expired_at IS NULL OR node.expired_at > datetime())
-             RETURN node.name AS name, node.namespace AS namespace,
-                    node.description AS description, score AS similarity
-             ORDER BY score DESC",
-            )
-            .param("query", ft_query)
-            .param("limit", limit as i64)
-            .param("namespaces", namespaces.to_vec()),
+            query(concept_fulltext_cypher())
+                .param("query", ft_query)
+                .param("limit", limit as i64)
+                .param("namespaces", namespaces.to_vec()),
         )
         .await;
 
@@ -2518,6 +2637,59 @@ pub async fn search_concepts_fulltext(
                     name,
                     namespace,
                     description,
+                    similarity: similarity as f32,
+                });
+            }
+            Ok(results)
+        }
+        Err(_) => Ok(Vec::new()),
+    }
+}
+
+pub fn patch_fulltext_cypher(temporal_clause: &str) -> String {
+    format!(
+        "CALL db.index.fulltext.queryNodes('patch_fulltext', $query)
+     YIELD node, score
+     WHERE (node.namespace IS NULL OR node.namespace IN $namespaces){temporal_clause}
+     RETURN node.name AS name, COALESCE(node.namespace, 'global') AS namespace,
+            score AS similarity
+     ORDER BY score DESC
+     LIMIT $limit"
+    )
+}
+
+pub async fn search_patches_fulltext(
+    graph: &Graph,
+    query_text: &str,
+    limit: usize,
+    namespaces: &[String],
+    temporal: &TemporalQuery,
+) -> Result<Vec<SearchResult>> {
+    let cypher = patch_fulltext_cypher(&temporal.build_and_clause("node"));
+    let ft_query = build_fulltext_query(query_text);
+
+    let result = graph
+        .execute(
+            query(&cypher)
+                .param("query", ft_query)
+                .param("limit", limit as i64)
+                .param("namespaces", namespaces.to_vec()),
+        )
+        .await;
+
+    match result {
+        Ok(mut rows) => {
+            let mut results = Vec::new();
+            while let Some(row) = rows.next().await? {
+                let name: String = row.get("name").unwrap_or_default();
+                let namespace: String = row
+                    .get("namespace")
+                    .unwrap_or_else(|_| "global".to_string());
+                let similarity: f64 = row.get("similarity").unwrap_or(0.0);
+                results.push(SearchResult {
+                    name,
+                    namespace,
+                    description: None,
                     similarity: similarity as f32,
                 });
             }
@@ -2701,17 +2873,145 @@ pub struct EntryGate {
 }
 
 impl EntryGate {
+    pub fn floor_for(&self, candidate: &HybridCandidate) -> f32 {
+        if candidate.keyword {
+            self.min_cosine_with_keyword.min(self.min_cosine)
+        } else {
+            self.min_cosine
+        }
+    }
+
+    pub fn margin_for(&self, candidate: &HybridCandidate) -> Option<f32> {
+        candidate.cosine.map(|s| s - self.floor_for(candidate))
+    }
+
     fn admits(&self, candidate: &HybridCandidate, query_norm: &str) -> bool {
         if candidate.name.trim().to_lowercase() == query_norm {
             return true;
         }
-        let floor = if candidate.keyword {
-            self.min_cosine_with_keyword.min(self.min_cosine)
-        } else {
-            self.min_cosine
-        };
-        candidate.cosine.is_some_and(|s| s >= floor)
+        candidate
+            .cosine
+            .is_some_and(|s| s >= self.floor_for(candidate))
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FulltextEntry {
+    pub name: String,
+    pub score: f32,
+    pub commit: bool,
+}
+
+pub const FULLTEXT_COMMIT_SCORE: f32 = 50.0;
+
+fn query_terms(query_text: &str) -> Vec<String> {
+    query_text
+        .split(|c: char| c.is_whitespace() || c == '-')
+        .filter(|t| !t.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+pub fn fulltext_entry(query_text: &str, matches: &[SearchResult]) -> Option<FulltextEntry> {
+    let query_terms = query_terms(query_text);
+    let term_hits = |name: &str| {
+        let name_lower = name.to_lowercase();
+        query_terms
+            .iter()
+            .filter(|t| name_lower.contains(t.as_str()))
+            .count()
+    };
+    let best = matches
+        .iter()
+        .find(|r| term_hits(&r.name) > query_terms.len() / 2)?;
+    let commit =
+        term_hits(&best.name) == query_terms.len() || best.similarity >= FULLTEXT_COMMIT_SCORE;
+    Some(FulltextEntry {
+        name: best.name.clone(),
+        score: best.similarity,
+        commit,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExtractedConcept {
+    Known(String),
+    Gap,
+}
+
+pub fn patch_fulltext_entry(query_text: &str, matches: &[SearchResult]) -> Option<FulltextEntry> {
+    fulltext_entry(query_text, matches).filter(|e| e.commit)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PatchRole {
+    Entry,
+    Additional,
+}
+
+pub fn query_anchors_patch_name(query_text: &str, name: &str) -> bool {
+    let terms = query_terms(query_text);
+    if terms.is_empty() {
+        return false;
+    }
+    let name = name.to_lowercase();
+    let Some(head) = name
+        .split(|c: char| c.is_whitespace() || c == '-')
+        .find(|t| !t.is_empty())
+    else {
+        return false;
+    };
+    terms.iter().any(|t| t == head) && terms.iter().all(|t| name.contains(t.as_str()))
+}
+
+pub fn patch_fulltext_surface(
+    query_text: &str,
+    matches: &[SearchResult],
+    shown: &[String],
+    gap: bool,
+) -> Option<(FulltextEntry, PatchRole)> {
+    let best = patch_fulltext_entry(query_text, matches)?;
+    if shown.iter().any(|name| name == &best.name) {
+        return None;
+    }
+    if gap {
+        return Some((best, PatchRole::Entry));
+    }
+    if query_anchors_patch_name(query_text, &best.name)
+        && matches
+            .iter()
+            .filter(|m| query_anchors_patch_name(query_text, &m.name))
+            .count()
+            == 1
+    {
+        Some((best, PatchRole::Additional))
+    } else {
+        None
+    }
+}
+
+pub fn classify_extracted_concept(
+    term: &str,
+    substring_hits: &[String],
+    fulltext_hits: &[SearchResult],
+) -> ExtractedConcept {
+    if let Some(best) = substring_hits.first() {
+        return ExtractedConcept::Known(best.clone());
+    }
+    match fulltext_entry(term, fulltext_hits).filter(|e| e.commit) {
+        Some(entry) => ExtractedConcept::Known(entry.name),
+        None => ExtractedConcept::Gap,
+    }
+}
+
+pub fn entry_rejection_note(query: &str, closest: &HybridCandidate, gate: EntryGate) -> String {
+    let support = if closest.keyword { ", keyword" } else { "" };
+    format!(
+        "(hybrid: no confident match for '{query}'; closest '{}' [cos: {:.3} < {:.3}{support}])",
+        closest.name,
+        closest.cosine.unwrap_or(0.0),
+        gate.floor_for(closest),
+    )
 }
 
 pub fn confident_entries<'a>(
@@ -2728,15 +3028,18 @@ pub fn confident_entries<'a>(
         .collect()
 }
 
-pub fn closest_candidate(candidates: &[HybridCandidate]) -> Option<&HybridCandidate> {
+pub fn closest_candidate<'a>(
+    candidates: &'a [HybridCandidate],
+    gate: EntryGate,
+) -> Option<&'a HybridCandidate> {
     candidates
         .iter()
-        .filter(|c| c.cosine.is_some())
-        .max_by(|a, b| {
-            a.cosine
-                .partial_cmp(&b.cosine)
-                .unwrap_or(std::cmp::Ordering::Equal)
+        .filter_map(|c| gate.margin_for(c).map(|m| (c, m)))
+        .fold(None, |best, (c, m)| match best {
+            Some((_, best_margin)) if best_margin >= m => best,
+            _ => Some((c, m)),
         })
+        .map(|(c, _)| c)
 }
 
 pub async fn find_orphaned_concepts(
@@ -4235,6 +4538,537 @@ pub async fn mark_session_enriched(
 mod tests {
     use super::*;
 
+    fn owner(concept: &str, namespace: &str) -> PatchOwner {
+        owner_with(concept, namespace, 1)
+    }
+
+    fn owner_with(concept: &str, namespace: &str, patch_count: usize) -> PatchOwner {
+        PatchOwner {
+            concept: concept.to_string(),
+            namespace: namespace.to_string(),
+            patch_count,
+        }
+    }
+
+    fn ns(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn patch_owner_prefers_the_active_namespace_over_a_parent() {
+        let owners = vec![
+            owner("global-dues-notes", "global"),
+            owner("marina-owner-identities", "condo"),
+        ];
+
+        assert_eq!(
+            preferred_patch_owner(&owners, &ns(&["condo", "global"])),
+            Some("marina-owner-identities".to_string())
+        );
+        assert_eq!(
+            preferred_patch_owner(&owners, &ns(&["global"])),
+            Some("global-dues-notes".to_string())
+        );
+    }
+
+    #[test]
+    fn patch_owner_breaks_namespace_ties_by_name_and_handles_no_owner() {
+        let owners = vec![
+            owner("zeta-concept", "condo"),
+            owner("alpha-concept", "condo"),
+        ];
+
+        assert_eq!(
+            preferred_patch_owner(&owners, &ns(&["condo", "global"])),
+            Some("alpha-concept".to_string())
+        );
+        assert_eq!(preferred_patch_owner(&[], &ns(&["condo", "global"])), None);
+    }
+
+    #[test]
+    fn patch_owner_prefers_the_specific_owner_over_a_catch_all() {
+        let owners = vec![
+            owner_with("global", "global", 285),
+            owner_with("widget", "global", 41),
+        ];
+
+        assert_eq!(
+            preferred_patch_owner(&owners, &ns(&["global"])),
+            Some("widget".to_string())
+        );
+        assert_eq!(
+            preferred_patch_owner(
+                &[
+                    owner_with("broad-topic", "gizmo", 107),
+                    owner_with("gizmo-ep5", "gizmo", 6),
+                ],
+                &ns(&["gizmo", "global"])
+            ),
+            Some("gizmo-ep5".to_string())
+        );
+    }
+
+    #[test]
+    fn patch_owner_keeps_the_namespace_ahead_of_the_patch_count() {
+        let owners = vec![
+            owner_with("global-dues-notes", "global", 1),
+            owner_with("condo", "condo", 90),
+        ];
+
+        assert_eq!(
+            preferred_patch_owner(&owners, &ns(&["condo", "global"])),
+            Some("condo".to_string())
+        );
+    }
+
+    #[test]
+    fn patch_owner_cypher_returns_the_owner_patch_count() {
+        let cypher = patch_owner_cypher("");
+
+        assert_eq!(
+            cypher
+                .matches("count{ (c)-[:HAS_PATCH|DISCUSSED_IN]->(:KnowledgePatch) } AS patch_count")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn patch_owner_cypher_matches_patches_by_name_in_both_directions() {
+        let cypher = patch_owner_cypher("");
+
+        assert!(
+            cypher.contains(
+                "(c:Concept)-[:HAS_PATCH|DISCUSSED_IN]->(p:KnowledgePatch {name: $name})"
+            )
+        );
+        assert!(cypher.contains("(c:Concept)<-[:CORRECTS]-(p:KnowledgePatch {name: $name})"));
+        assert_eq!(cypher.matches("c.namespace IN $namespaces").count(), 2);
+        assert_eq!(
+            cypher
+                .matches("(p.namespace IS NULL OR p.namespace IN $namespaces)")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn patch_owner_cypher_applies_the_temporal_clause_to_the_patch() {
+        let temporal = TemporalQuery::default();
+        let cypher = patch_owner_cypher(&temporal.build_and_clause("p"));
+
+        assert_eq!(cypher.matches("p.invalid_at IS NULL").count(), 2);
+        assert_eq!(cypher.matches("p.expired_at IS NULL").count(), 2);
+        assert_eq!(patch_owner_cypher("").matches("p.invalid_at").count(), 0);
+    }
+
+    #[test]
+    fn patch_by_name_cypher_matches_the_exact_name_and_keeps_the_temporal_clause() {
+        let temporal = TemporalQuery::default();
+        let cypher = patch_by_name_cypher(&temporal.build_and_clause("p"));
+
+        assert!(cypher.contains("MATCH (p:KnowledgePatch {name: $name})"));
+        assert!(cypher.contains("(p.namespace IS NULL OR p.namespace IN $namespaces)"));
+        assert!(cypher.contains("p.invalid_at IS NULL"));
+        assert!(cypher.contains("p.content AS content"));
+        assert!(!cypher.contains("CONTAINS"));
+        assert!(!patch_by_name_cypher("").contains("p.invalid_at"));
+    }
+
+    #[test]
+    fn namespace_rank_orders_by_search_position_and_sinks_unknown_namespaces() {
+        let search = ns(&["condo", "global"]);
+
+        assert_eq!(namespace_rank("condo", &search), 0);
+        assert_eq!(namespace_rank("global", &search), 1);
+        assert_eq!(namespace_rank("gizmo", &search), usize::MAX);
+    }
+
+    fn ft(name: &str, similarity: f32) -> SearchResult {
+        SearchResult {
+            name: name.to_string(),
+            namespace: "storefront".to_string(),
+            description: None,
+            similarity,
+        }
+    }
+
+    #[test]
+    fn a_term_the_substring_query_misses_is_resolved_by_fulltext() {
+        let fulltext = [ft("holiday-badge-scheduling", 19.52)];
+        assert_eq!(
+            classify_extracted_concept("holiday-scheduling", &[], &fulltext),
+            ExtractedConcept::Known("holiday-badge-scheduling".to_string())
+        );
+    }
+
+    #[test]
+    fn a_term_no_tier_resolves_stays_a_gap() {
+        let fulltext = [
+            ft("streak-calculator-holiday-rules", 8.4),
+            ft("holiday-rest-days", 6.1),
+        ];
+        assert_eq!(
+            classify_extracted_concept("christmas", &[], &fulltext),
+            ExtractedConcept::Gap
+        );
+        assert_eq!(
+            classify_extracted_concept("christmas", &[], &[]),
+            ExtractedConcept::Gap
+        );
+    }
+
+    #[test]
+    fn patch_fulltext_cypher_filters_the_namespace_and_keeps_the_temporal_clause() {
+        let temporal = TemporalQuery::default();
+        let cypher = patch_fulltext_cypher(&temporal.build_and_clause("node"));
+
+        assert!(cypher.contains("queryNodes('patch_fulltext', $query)"));
+        assert!(cypher.contains("(node.namespace IS NULL OR node.namespace IN $namespaces)"));
+        assert!(cypher.contains("node.invalid_at IS NULL"));
+        assert!(cypher.contains("node.expired_at IS NULL"));
+        assert!(!patch_fulltext_cypher("").contains("node.invalid_at"));
+    }
+
+    #[test]
+    fn a_natural_language_phrasing_of_a_patch_name_enters_that_patch() {
+        let matches = [ft("juniper-unit8-2026-arrears", 19.82)];
+
+        assert_eq!(
+            patch_fulltext_entry("juniper unit 8 arrears", &matches),
+            Some(FulltextEntry {
+                name: "juniper-unit8-2026-arrears".to_string(),
+                score: 19.82,
+                commit: true,
+            })
+        );
+        assert_eq!(
+            patch_fulltext_entry("juniper arrears", &matches),
+            Some(FulltextEntry {
+                name: "juniper-unit8-2026-arrears".to_string(),
+                score: 19.82,
+                commit: true,
+            })
+        );
+    }
+
+    #[test]
+    fn a_patch_name_matching_only_some_query_terms_is_not_entered() {
+        let matches = [ft("juniper-unit8-2026-dues", 21.42)];
+
+        assert!(fulltext_entry("juniper unit 8 arrears", &matches).is_some());
+        assert_eq!(
+            patch_fulltext_entry("juniper unit 8 arrears", &matches),
+            None
+        );
+        assert_eq!(patch_fulltext_entry("juniper unit 8 arrears", &[]), None);
+    }
+
+    #[test]
+    fn a_patch_the_query_names_is_surfaced_alongside_a_successful_walk() {
+        let matches = [ft("juniper-unit8-2026-arrears", 19.82)];
+        let best = FulltextEntry {
+            name: "juniper-unit8-2026-arrears".to_string(),
+            score: 19.82,
+            commit: true,
+        };
+
+        assert_eq!(
+            patch_fulltext_surface("juniper unit 8 arrears", &matches, &[], false),
+            Some((best.clone(), PatchRole::Additional))
+        );
+        assert_eq!(
+            patch_fulltext_surface("juniper", &matches, &[], false),
+            Some((
+                FulltextEntry {
+                    name: "juniper-unit8-2026-arrears".to_string(),
+                    score: 19.82,
+                    commit: true,
+                },
+                PatchRole::Additional
+            ))
+        );
+        assert_eq!(
+            patch_fulltext_surface("juniper unit 8 arrears", &matches, &[], true),
+            Some((best, PatchRole::Entry))
+        );
+    }
+
+    #[test]
+    fn a_term_naming_several_patches_is_not_surfaced_alongside_a_successful_walk() {
+        let matches = [
+            ft("shopify-collective", 9.15),
+            ft("shopify-store-migration", 8.24),
+            ft("shopify-theme-align", 8.24),
+        ];
+
+        assert_eq!(
+            patch_fulltext_surface("shopify", &matches, &[], false),
+            None
+        );
+        assert_eq!(
+            patch_fulltext_surface("shopify", &matches, &[], true),
+            Some((
+                FulltextEntry {
+                    name: "shopify-collective".to_string(),
+                    score: 9.15,
+                    commit: true,
+                },
+                PatchRole::Entry
+            ))
+        );
+    }
+
+    #[test]
+    fn a_patch_named_only_from_its_tail_is_not_surfaced_alongside_a_successful_walk() {
+        for (query, name, score) in [
+            ("config", "bandstand-v2-dev-config", 13.22),
+            ("testing", "gizmo-tab-bar-hit-testing", 11.21),
+            ("security", "gizmo-native-security-perf-hardening", 11.21),
+            ("insight", "affinity-rfq-preprocessing-insight", 13.22),
+            ("sets", "bandstand-pr259-gift-sets-merge", 12.13),
+            (
+                "email",
+                "bandstand-shipping-emails-shopify-native-2026-11-03",
+                1.48,
+            ),
+            (
+                "webhook",
+                "bandstand-tracking-page-webhooks-live-2026-11-05",
+                1.92,
+            ),
+            ("react", "fast-simon-kit-react19", 1.98),
+        ] {
+            let matches = [ft(name, score)];
+            assert!(
+                !query_anchors_patch_name(query, name),
+                "{query} should not anchor {name}"
+            );
+            assert_eq!(
+                patch_fulltext_surface(query, &matches, &[], false),
+                None,
+                "{query} -> {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_patch_whose_name_starts_with_a_query_term_anchors_at_every_phrasing() {
+        for (query, name) in [
+            ("juniper", "juniper-unit8-2026-arrears"),
+            ("juniper arrears", "juniper-unit8-2026-arrears"),
+            ("juniper unit 8 arrears", "juniper-unit8-2026-arrears"),
+            ("juniper unit8 2026 arrears", "juniper-unit8-2026-arrears"),
+            ("frontend", "frontend-aesthetics"),
+            ("omniwm", "omniwm-collapsed-bar-fix"),
+            ("home-server retired", "home-server-retired-2026-11-27"),
+            (
+                "widget staging preview per market",
+                "widget-staging-preview-per-market",
+            ),
+            ("asana-api", "asana-prefer-api-not-browser"),
+            ("wl-copy", "wl-copy-from-claude-bash"),
+        ] {
+            assert!(
+                query_anchors_patch_name(query, name),
+                "{query} should anchor {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_query_term_matching_only_part_of_the_leading_name_token_does_not_anchor() {
+        assert!(!query_anchors_patch_name("band", "bandstand-v2-dev-config"));
+        assert!(!query_anchors_patch_name("", "juniper-unit8-2026-arrears"));
+        assert!(!query_anchors_patch_name("juniper", ""));
+    }
+
+    #[test]
+    fn a_patch_committing_on_score_alone_cannot_borrow_another_rows_anchor() {
+        let matches = [
+            ft("juniper-unit8-2026-dues", FULLTEXT_COMMIT_SCORE + 10.0),
+            ft("juniper-unit8-2026-arrears", 19.83),
+        ];
+
+        assert_eq!(
+            patch_fulltext_entry("juniper unit 8 arrears", &matches),
+            Some(FulltextEntry {
+                name: "juniper-unit8-2026-dues".to_string(),
+                score: FULLTEXT_COMMIT_SCORE + 10.0,
+                commit: true,
+            })
+        );
+        assert_eq!(
+            matches
+                .iter()
+                .filter(|m| query_anchors_patch_name("juniper unit 8 arrears", &m.name))
+                .count(),
+            1
+        );
+        assert_eq!(
+            patch_fulltext_surface("juniper unit 8 arrears", &matches, &[], false),
+            None
+        );
+    }
+
+    #[test]
+    fn a_patch_the_walk_already_printed_is_not_surfaced_again() {
+        let matches = [ft("juniper-unit8-2026-arrears", 19.82)];
+        let shown = ["juniper-unit8-2026-arrears".to_string()];
+
+        assert_eq!(
+            patch_fulltext_surface("juniper unit 8 arrears", &matches, &shown, false),
+            None
+        );
+        assert_eq!(
+            patch_fulltext_surface("juniper unit 8 arrears", &matches, &shown, true),
+            None
+        );
+    }
+
+    #[test]
+    fn a_patch_name_matching_only_some_query_terms_is_surfaced_in_neither_role() {
+        let matches = [ft("juniper-unit8-2026-dues", 21.42)];
+
+        assert_eq!(
+            patch_fulltext_surface("juniper unit 8 arrears", &matches, &[], false),
+            None
+        );
+        assert_eq!(
+            patch_fulltext_surface("juniper unit 8 arrears", &matches, &[], true),
+            None
+        );
+
+        let on_score_alone = [ft("juniper-unit8-2026-dues", FULLTEXT_COMMIT_SCORE)];
+
+        assert_eq!(
+            patch_fulltext_surface("juniper unit 8 arrears", &on_score_alone, &[], false),
+            None
+        );
+        assert_eq!(
+            patch_fulltext_surface("juniper unit 8 arrears", &on_score_alone, &[], true),
+            Some((
+                FulltextEntry {
+                    name: "juniper-unit8-2026-dues".to_string(),
+                    score: FULLTEXT_COMMIT_SCORE,
+                    commit: true,
+                },
+                PatchRole::Entry
+            ))
+        );
+    }
+
+    #[test]
+    fn a_fulltext_hit_that_does_not_commit_stays_a_gap() {
+        let fulltext = [ft("cart-tier-config", 8.9)];
+
+        assert!(fulltext_entry("cart tier variant config", &fulltext).is_some());
+        assert_eq!(
+            classify_extracted_concept("cart tier variant config", &[], &fulltext),
+            ExtractedConcept::Gap
+        );
+    }
+
+    #[test]
+    fn a_substring_hit_still_decides_and_keeps_its_own_ordering() {
+        let substring = ["crontab-safety".to_string(), "cron".to_string()];
+        let fulltext = [ft("cron", 99.0)];
+        assert_eq!(
+            classify_extracted_concept("cron", &substring, &fulltext),
+            ExtractedConcept::Known("crontab-safety".to_string())
+        );
+        assert_eq!(
+            classify_extracted_concept("cron", &substring, &[]),
+            ExtractedConcept::Known("crontab-safety".to_string())
+        );
+    }
+
+    #[test]
+    fn a_name_holding_every_query_token_commits() {
+        let matches = [ft("holiday-badge-scheduling", 19.52)];
+        let entry = fulltext_entry("holiday-scheduling", &matches).unwrap();
+        assert_eq!(entry.name, "holiday-badge-scheduling");
+        assert!(entry.commit);
+    }
+
+    #[test]
+    fn a_term_absent_from_every_name_is_still_a_gap() {
+        let matches = [
+            ft("streak-calculator-holiday-rules", 8.4),
+            ft("holiday-rest-days", 6.1),
+        ];
+        assert_eq!(fulltext_entry("christmas", &matches), None);
+    }
+
+    #[test]
+    fn no_fulltext_rows_is_a_gap() {
+        assert_eq!(fulltext_entry("holiday-scheduling", &[]), None);
+    }
+
+    #[test]
+    fn a_partial_token_match_below_the_commit_score_does_not_commit() {
+        let matches = [ft("holiday-badge-rules", 12.0)];
+        let entry = fulltext_entry("holiday badge scheduling", &matches).unwrap();
+        assert_eq!(entry.name, "holiday-badge-rules");
+        assert!(!entry.commit);
+    }
+
+    #[test]
+    fn a_partial_token_match_commits_once_it_clears_the_score() {
+        let matches = [ft("holiday-badge-rules", FULLTEXT_COMMIT_SCORE)];
+        let entry = fulltext_entry("holiday badge scheduling", &matches).unwrap();
+        assert!(entry.commit);
+    }
+
+    #[test]
+    fn a_minority_token_match_is_rejected_outright() {
+        let matches = [ft("holiday-rest-days", 90.0)];
+        assert_eq!(
+            fulltext_entry("holiday badge scheduling logic", &matches),
+            None
+        );
+    }
+
+    #[test]
+    fn the_first_name_clearing_the_token_bar_wins() {
+        let matches = [
+            ft("holiday-rest-days", 30.0),
+            ft("holiday-badge-scheduling", 20.0),
+        ];
+        let entry = fulltext_entry("holiday-scheduling", &matches).unwrap();
+        assert_eq!(entry.name, "holiday-badge-scheduling");
+        assert!(entry.commit);
+    }
+
+    #[test]
+    fn a_single_token_query_commits_on_a_substring_name() {
+        let matches = [ft("shopify-discounts", 11.0)];
+        let entry = fulltext_entry("discounts", &matches).unwrap();
+        assert_eq!(entry.name, "shopify-discounts");
+        assert!(entry.commit);
+    }
+
+    #[test]
+    fn concept_fulltext_limits_rows_after_filtering_by_namespace() {
+        let cypher = concept_fulltext_cypher();
+
+        assert!(
+            !cypher.contains("{limit:"),
+            "the index call caps Lucene's top-N before the namespace filter, so \
+             in-namespace rows are dropped for rows the caller cannot see: {cypher}"
+        );
+
+        let filter_at = cypher
+            .find("WHERE node.namespace IN $namespaces")
+            .expect("namespace filter");
+        let limit_at = cypher.rfind("LIMIT $limit").expect("row limit");
+
+        assert!(
+            filter_at < limit_at,
+            "LIMIT must apply to the filtered rows: {cypher}"
+        );
+    }
+
     #[test]
     fn neo4j_location_names_where_the_address_came_from() {
         let target = crate::config::Neo4jTarget {
@@ -4377,6 +5211,53 @@ mod tests {
     }
 
     #[test]
+    fn rejection_note_reports_the_keyword_floor_that_was_applied() {
+        let closest = with_keyword(candidate("slack-unread-dom-polling", 1.0, Some(0.832)));
+
+        let note = entry_rejection_note(
+            "slack unread dom polling brazil winter holidays tax",
+            &closest,
+            GATE,
+        );
+
+        assert_eq!(
+            note,
+            "(hybrid: no confident match for 'slack unread dom polling brazil winter holidays tax'; \
+             closest 'slack-unread-dom-polling' [cos: 0.832 < 0.835, keyword])"
+        );
+        assert!(!note.contains("0.865"));
+    }
+
+    #[test]
+    fn rejection_note_reports_the_plain_floor_without_keyword_support() {
+        let closest = candidate("widget-preorder-app-servers", 1.0, Some(0.859));
+
+        assert_eq!(
+            entry_rejection_note("widget server status report", &closest, GATE),
+            "(hybrid: no confident match for 'widget server status report'; \
+             closest 'widget-preorder-app-servers' [cos: 0.859 < 0.865])"
+        );
+    }
+
+    #[test]
+    fn rejection_note_floor_matches_what_the_gate_rejected() {
+        for closest in [
+            candidate("plain", 1.0, Some(0.80)),
+            with_keyword(candidate("supported", 1.0, Some(0.80))),
+        ] {
+            let floor = GATE.floor_for(&closest);
+
+            assert!(confident_entries(&[closest.clone()], "unrelated query", GATE, 3).is_empty());
+            assert!(
+                entry_rejection_note("unrelated query", &closest, GATE)
+                    .contains(&format!("< {floor:.3}")),
+                "note must quote the floor the gate used for {}",
+                closest.name
+            );
+        }
+    }
+
+    #[test]
     fn confident_entries_drops_low_cosine_noise() {
         let candidates = vec![
             candidate("correction-zsh", 0.6, Some(0.855)),
@@ -4423,38 +5304,84 @@ mod tests {
     }
 
     #[test]
-    fn closest_candidate_picks_highest_cosine_and_skips_keyword_only() {
+    fn closest_candidate_picks_higher_cosine_under_one_floor_and_skips_rows_without_cosine() {
         let candidates = vec![
             candidate("kw-only", 0.4, None),
             candidate("near", 0.3, Some(0.83)),
             candidate("nearer", 0.2, Some(0.85)),
         ];
 
-        assert_eq!(closest_candidate(&candidates).unwrap().name, "nearer");
-        assert!(closest_candidate(&[candidate("kw-only", 0.4, None)]).is_none());
+        assert_eq!(closest_candidate(&candidates, GATE).unwrap().name, "nearer");
+        assert!(closest_candidate(&[candidate("kw-only", 0.4, None)], GATE).is_none());
     }
 
     #[test]
-    fn fallback_is_ignored_when_directed_traversal_found_anything() {
-        let primary = vec!["direct-hit".to_string()];
-        let fallback = vec!["inbound-a".to_string(), "inbound-b".to_string()];
+    fn closest_candidate_ranks_by_distance_from_the_floor_the_gate_would_apply() {
+        let candidates = vec![
+            candidate("memory-migration-to-graph", 0.6, Some(0.859)),
+            with_keyword(candidate("systemd-service-claude", 0.9, Some(0.832))),
+        ];
 
+        assert!(confident_entries(&candidates, "neo4j systemd claude code", GATE, 3).is_empty());
         assert_eq!(
-            connections_with_fallback(primary.clone(), fallback, 200),
-            primary
+            closest_candidate(&candidates, GATE).unwrap().name,
+            "systemd-service-claude"
         );
     }
 
     #[test]
-    fn fallback_supplies_inbound_neighbours_when_directed_traversal_is_empty() {
-        let fallback = vec![
+    fn closest_candidate_keeps_the_better_fused_row_when_margins_tie() {
+        let candidates = vec![
+            with_keyword(candidate("better-fused", 0.9, Some(0.83))),
+            with_keyword(candidate("worse-fused", 0.6, Some(0.83))),
+        ];
+
+        assert_eq!(
+            closest_candidate(&candidates, GATE).unwrap().name,
+            "better-fused"
+        );
+    }
+
+    #[test]
+    fn rejection_note_names_the_candidate_nearest_to_admission() {
+        let candidates = vec![
+            candidate("memory-migration-to-graph", 0.6, Some(0.859)),
+            with_keyword(candidate("systemd-service-claude", 0.9, Some(0.832))),
+        ];
+        let closest = closest_candidate(&candidates, GATE).unwrap();
+
+        assert_eq!(
+            entry_rejection_note("neo4j systemd claude code", closest, GATE),
+            "(hybrid: no confident match for 'neo4j systemd claude code'; \
+             closest 'systemd-service-claude' [cos: 0.832 < 0.835, keyword])"
+        );
+    }
+
+    #[test]
+    fn inbound_neighbours_join_a_directed_traversal_that_already_found_something() {
+        let primary = vec!["claude-session".to_string(), "claude".to_string()];
+        let inbound = vec!["hostname-and-cwd-check".to_string()];
+
+        assert_eq!(
+            merge_symmetric_connections(primary, inbound, 200),
+            vec![
+                "claude-session".to_string(),
+                "claude".to_string(),
+                "hostname-and-cwd-check".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_supplies_inbound_neighbours_when_directed_traversal_is_empty() {
+        let inbound = vec![
             "bfcm-sitewide-discount-sale".to_string(),
             "bfcm-discount-deactivation".to_string(),
             "bfcm-sitewide-discount-sale".to_string(),
         ];
 
         assert_eq!(
-            connections_with_fallback(Vec::new(), fallback, 200),
+            merge_symmetric_connections(Vec::new(), inbound, 200),
             vec![
                 "bfcm-sitewide-discount-sale".to_string(),
                 "bfcm-discount-deactivation".to_string(),
@@ -4463,14 +5390,33 @@ mod tests {
     }
 
     #[test]
-    fn fallback_respects_the_walk_limit_and_stays_empty_without_candidates() {
-        let fallback = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+    fn merge_keeps_one_entry_per_name_across_both_directions() {
+        let primary = vec!["shared".to_string(), "outbound-only".to_string()];
+        let inbound = vec!["shared".to_string(), "inbound-only".to_string()];
 
         assert_eq!(
-            connections_with_fallback(Vec::new(), fallback, 2),
+            merge_symmetric_connections(primary, inbound, 200),
+            vec![
+                "shared".to_string(),
+                "outbound-only".to_string(),
+                "inbound-only".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_respects_the_walk_limit_and_stays_empty_without_candidates() {
+        let inbound = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+
+        assert_eq!(
+            merge_symmetric_connections(Vec::new(), inbound.clone(), 2),
             vec!["a".to_string(), "b".to_string()]
         );
-        assert!(connections_with_fallback(Vec::new(), Vec::new(), 200).is_empty());
+        assert_eq!(
+            merge_symmetric_connections(vec!["p".to_string()], inbound, 2),
+            vec!["p".to_string(), "a".to_string()]
+        );
+        assert!(merge_symmetric_connections(Vec::new(), Vec::new(), 200).is_empty());
     }
 
     #[test]
