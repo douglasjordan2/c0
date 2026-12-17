@@ -574,7 +574,7 @@ enum AuditCommands {
     Dedupe {
         #[arg(
             long,
-            default_value = "0.70",
+            default_value = audit::DEDUPE_DEFAULT_THRESHOLD,
             help = "Min raw cosine similarity against the global concept to auto-merge. Raw [-1,1], not Neo4j's normalised (1+cos)/2 score"
         )]
         threshold: f32,
@@ -890,6 +890,28 @@ fn should_use_semantic(query: &str) -> bool {
         .filter(|t| !t.is_empty())
         .count();
     query.len() > 10 || query.contains(' ') || token_count > 1
+}
+
+fn render_similar_concepts(name: &str, similar: &[(String, f32)], threshold: f32) -> String {
+    use std::fmt::Write as _;
+
+    let floor = embeddings::index_score_to_cosine(threshold);
+    let mut out = format!("⚠️  Similar concepts already exist (cosine ≥ {floor:.2}):\n");
+    for (similar_name, score) in similar {
+        let _ = writeln!(
+            out,
+            "   - {} (cosine {:.2})",
+            similar_name,
+            embeddings::index_score_to_cosine(*score)
+        );
+    }
+    out.push('\n');
+    out.push_str("Consider:\n");
+    if let Some((best_name, _)) = similar.first() {
+        let _ = writeln!(out, "  c0 relate {name} RELATED_TO {best_name}");
+    }
+    let _ = writeln!(out, "  c0 add concept {name} --force  # to create anyway");
+    out
 }
 
 fn get_session_id() -> Option<String> {
@@ -1723,20 +1745,14 @@ async fn main() -> Result<()> {
 
                     if !similar.is_empty() {
                         if !quiet {
-                            println!("⚠️  Similar concepts already exist:");
-                            for (similar_name, similarity) in &similar {
-                                println!(
-                                    "   - {} ({:.0}% similar)",
-                                    similar_name,
-                                    similarity * 100.0
-                                );
-                            }
-                            println!();
-                            println!("Consider:");
-                            if let Some((best_name, _)) = similar.first() {
-                                println!("  c0 relate {name} RELATED_TO {best_name}");
-                            }
-                            println!("  c0 add concept {name} --force  # to create anyway");
+                            print!(
+                                "{}",
+                                render_similar_concepts(
+                                    &name,
+                                    &similar,
+                                    semantic_config.default_threshold
+                                )
+                            );
                         }
                         // Exit with a distinct non-zero code so callers checking
                         // `$?` can tell "blocked as duplicate" (2) apart from
@@ -4075,8 +4091,8 @@ async fn main() -> Result<()> {
 mod tests {
     use super::{
         EmptyWalk, ExtractConceptAction, PatchFallback, classify_empty_walk,
-        extract_concept_action, inbox_has_dead_end, patch_fallback, should_use_semantic,
-        truncate_display,
+        extract_concept_action, inbox_has_dead_end, patch_fallback, render_similar_concepts,
+        should_use_semantic, truncate_display,
     };
 
     fn names(list: &[&str]) -> Vec<String> {
@@ -4297,6 +4313,53 @@ mod tests {
             "voltr",
             "bolt://localhost:7687"
         ));
+    }
+
+    #[test]
+    fn similarity_warning_reports_raw_cosine_not_the_index_score() {
+        let similar = vec![
+            ("bank-deposit-reconciliation".to_string(), 0.8436),
+            ("pdfimages-inspection".to_string(), 0.8421),
+        ];
+        let out = render_similar_concepts("mobile-check-deposit", &similar, 0.75);
+
+        assert!(
+            out.contains("pdfimages-inspection (cosine 0.68)"),
+            "index score 0.8421 is raw cosine 0.68, got:\n{out}"
+        );
+        assert!(
+            out.contains("bank-deposit-reconciliation (cosine 0.69)"),
+            "index score 0.8436 is raw cosine 0.69, got:\n{out}"
+        );
+        assert!(
+            !out.contains("84%"),
+            "normalised score must not be shown as a similarity percentage:\n{out}"
+        );
+    }
+
+    #[test]
+    fn similarity_warning_states_the_gate_in_the_same_unit() {
+        let similar = vec![("bank-deposit-reconciliation".to_string(), 0.8436)];
+        let out = render_similar_concepts("mobile-check-deposit", &similar, 0.75);
+
+        assert!(
+            out.contains("cosine ≥ 0.50"),
+            "a 0.75 normalised threshold gates at raw cosine 0.50, got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn similarity_warning_keeps_its_advice() {
+        let similar = vec![
+            ("mobile-check-deposit-reconciliation".to_string(), 0.8942),
+            ("bank-deposit-check-tracing".to_string(), 0.8848),
+        ];
+        let out = render_similar_concepts("mobile-check-deposit", &similar, 0.75);
+
+        assert!(out.contains(
+            "c0 relate mobile-check-deposit RELATED_TO mobile-check-deposit-reconciliation"
+        ));
+        assert!(out.contains("c0 add concept mobile-check-deposit --force"));
     }
 
     #[test]

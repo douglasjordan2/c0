@@ -4,6 +4,8 @@ use serde::Serialize;
 
 use crate::embeddings::cosine_similarity;
 
+pub const DEDUPE_DEFAULT_THRESHOLD: &str = "0.70";
+
 #[derive(Debug, Clone, Serialize)]
 pub struct StalenessCandidate {
     pub name: String,
@@ -1258,15 +1260,27 @@ pub async fn dedupe_rollback(graph: &Graph, run: Option<&str>, json: bool) -> Re
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod dedupe_tests {
+    use super::DEDUPE_DEFAULT_THRESHOLD;
     use crate::embeddings::cosine_similarity;
 
     fn normalised(raw: f32) -> f32 {
         (1.0 + raw) / 2.0
     }
 
+    fn shipped_default() -> f32 {
+        DEDUPE_DEFAULT_THRESHOLD
+            .parse::<f32>()
+            .expect("dedupe default threshold must parse as f32")
+    }
+
     #[test]
-    fn default_threshold_matches_neo4j_normalised_085() {
-        assert!((normalised(0.70) - 0.85).abs() < 1e-6);
+    fn shipped_dedupe_default_is_raw_cosine_070() {
+        assert!((shipped_default() - 0.70).abs() < 1e-6);
+    }
+
+    #[test]
+    fn shipped_dedupe_default_is_neo4j_normalised_085() {
+        assert!((normalised(shipped_default()) - 0.85).abs() < 1e-6);
     }
 
     #[test]
@@ -1279,6 +1293,6 @@ mod dedupe_tests {
     fn orthogonal_embeddings_fall_below_default_threshold() {
         let a = vec![1.0f32, 0.0];
         let b = vec![0.0f32, 1.0];
-        assert!(cosine_similarity(&a, &b) < 0.70);
+        assert!(cosine_similarity(&a, &b) < shipped_default());
     }
 }

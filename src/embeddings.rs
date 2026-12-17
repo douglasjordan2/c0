@@ -101,9 +101,32 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     dot / (norm_a * norm_b)
 }
 
+pub fn index_score_to_cosine(score: f32) -> f32 {
+    (2.0 * score - 1.0).clamp(-1.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn index_score_converts_back_to_raw_cosine() {
+        for raw in [-1.0f32, -0.25, 0.0, 0.5, 0.6862, 0.86, 1.0] {
+            let normalised = (1.0 + raw) / 2.0;
+            assert!(
+                (index_score_to_cosine(normalised) - raw).abs() < 1e-5,
+                "normalised {normalised} should map back to {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn index_score_to_cosine_stays_in_range() {
+        assert!((index_score_to_cosine(0.0) - (-1.0)).abs() < 1e-6);
+        assert!((index_score_to_cosine(1.0) - 1.0).abs() < 1e-6);
+        assert!((index_score_to_cosine(1.5) - 1.0).abs() < 1e-6);
+        assert!((index_score_to_cosine(-0.5) - (-1.0)).abs() < 1e-6);
+    }
 
     #[test]
     fn test_cosine_similarity() {
