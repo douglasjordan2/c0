@@ -1123,6 +1123,24 @@ async fn embed_text_opt(
     }
 }
 
+async fn embed_or_reuse(
+    cache: &HashMap<String, (String, Vec<f32>)>,
+    id: &str,
+    client: Option<&embeddings::OllamaClient>,
+    text: &str,
+    min_chars: usize,
+) -> (Option<Vec<f32>>, u32) {
+    if text.len() < min_chars {
+        return (None, 0);
+    }
+    if let Some((cached_text, cached_emb)) = cache.get(id)
+        && cached_text == text
+    {
+        return (Some(cached_emb.clone()), 0);
+    }
+    embed_text_opt(client, text, min_chars).await
+}
+
 /// The *write* half of c0's source-adapter contract: persist a
 /// [`ParsedSession`] into the graph.
 ///
@@ -1137,6 +1155,7 @@ async fn write_parsed_session(
     graph_conn: &neo4rs::Graph,
     parsed: ParsedSession,
     ollama: Option<&embeddings::OllamaClient>,
+    reuse_embeddings: bool,
     stats: &mut ExtractStats,
 ) -> Result<()> {
     let session = Session {
@@ -1162,12 +1181,27 @@ async fn write_parsed_session(
     stats.embed_calls += n;
     graph::add_session(graph_conn, &session, session_emb.as_deref()).await?;
 
+    let cache = if reuse_embeddings && ollama.is_some() {
+        graph::session_embedding_cache(graph_conn, &parsed.session_id)
+            .await
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
     graph::delete_session_turns(graph_conn, &parsed.session_id).await?;
 
     let mut agg = SessionAggregates::default();
 
     for pturn in &parsed.turns {
-        let (turn_emb, n) = embed_text_opt(ollama, &pturn.text, TURN_EMBED_MIN_CHARS).await;
+        let (turn_emb, n) = embed_or_reuse(
+            &cache,
+            &pturn.turn_id,
+            ollama,
+            &pturn.text,
+            TURN_EMBED_MIN_CHARS,
+        )
+        .await;
         stats.embed_calls += n;
 
         let turn = Turn {
@@ -1200,8 +1234,14 @@ async fn write_parsed_session(
         agg.total_tool_calls += pturn.tool_use_count;
 
         for refl in &pturn.reflections {
-            let (refl_emb, n) =
-                embed_text_opt(ollama, &refl.text, REFLECTION_EMBED_MIN_CHARS).await;
+            let (refl_emb, n) = embed_or_reuse(
+                &cache,
+                &refl.reflection_id,
+                ollama,
+                &refl.text,
+                REFLECTION_EMBED_MIN_CHARS,
+            )
+            .await;
             stats.embed_calls += n;
             let r = Reflection {
                 reflection_id: refl.reflection_id.clone(),
@@ -1303,7 +1343,7 @@ pub async fn extract_session(
             .sum::<usize>(),
     );
 
-    write_parsed_session(&graph_conn, parsed, ollama.as_ref(), &mut stats).await?;
+    write_parsed_session(&graph_conn, parsed, ollama.as_ref(), !force, &mut stats).await?;
     stats.sessions_extracted += 1;
 
     if let Some(m) = current_mtime {
@@ -1400,8 +1440,14 @@ pub async fn extract_all(force: bool, skip_sidechains: bool) -> Result<ExtractSt
                     );
                     std::io::stdout().flush().ok();
 
-                    match write_parsed_session(&graph_conn, parsed, ollama.as_ref(), &mut stats)
-                        .await
+                    match write_parsed_session(
+                        &graph_conn,
+                        parsed,
+                        ollama.as_ref(),
+                        !force,
+                        &mut stats,
+                    )
+                    .await
                     {
                         Ok(()) => {
                             stats.sessions_extracted += 1;

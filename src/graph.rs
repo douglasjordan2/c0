@@ -3960,6 +3960,40 @@ pub async fn build_reply_chain(graph: &Graph, session_id: &str) -> Result<u64> {
 }
 
 #[cfg(feature = "sessions")]
+pub async fn session_embedding_cache(
+    graph: &Graph,
+    session_id: &str,
+) -> Result<HashMap<String, (String, Vec<f32>)>> {
+    let mut result = graph
+        .execute(
+            query(
+                "MATCH (s:Session {session_id: $session_id})-[:HAS_TURN]->(t:Turn)
+             WHERE t.embedding IS NOT NULL
+             RETURN t.turn_id AS id, t.text AS text, t.embedding AS embedding
+             UNION ALL
+             MATCH (s:Session {session_id: $session_id})-[:HAS_TURN]->(:Turn)-[:HAS_REFLECTION]->(r:Reflection)
+             WHERE r.embedding IS NOT NULL
+             RETURN r.reflection_id AS id, r.text AS text, r.embedding AS embedding",
+            )
+            .param("session_id", session_id),
+        )
+        .await?;
+
+    let mut cache = HashMap::new();
+    while let Some(row) = result.next().await? {
+        let (Ok(id), Ok(text), Ok(embedding)) = (
+            row.get::<String>("id"),
+            row.get::<String>("text"),
+            row.get::<Vec<f64>>("embedding"),
+        ) else {
+            continue;
+        };
+        cache.insert(id, (text, embedding.iter().map(|&x| x as f32).collect()));
+    }
+    Ok(cache)
+}
+
+#[cfg(feature = "sessions")]
 pub async fn delete_session_turns(graph: &Graph, session_id: &str) -> Result<u64> {
     let mut result = graph
         .execute(
